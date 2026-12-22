@@ -98,6 +98,7 @@ pub struct Shell {
     running: RefCell<HashSet<String>>,
     running_scan_in_flight: Cell<bool>,
     file_generation: Cell<u64>,
+    file_cancel: file_search::CancelToken,
     cc_generation: Cell<u64>,
     volume_debounce: RefCell<Option<glib::SourceId>>,
     brightness_debounce: RefCell<Option<glib::SourceId>>,
@@ -810,6 +811,7 @@ impl Shell {
                 running: RefCell::new(HashSet::new()),
                 running_scan_in_flight: Cell::new(false),
                 file_generation: Cell::new(0),
+                file_cancel: file_search::CancelToken::default(),
                 cc_generation: Cell::new(0),
                 volume_debounce: RefCell::new(None),
                 brightness_debounce: RefCell::new(None),
@@ -1359,6 +1361,8 @@ impl Shell {
     fn search_files(self: &Rc<Self>, query: &str) {
         let generation = self.file_generation.get() + 1;
         self.file_generation.set(generation);
+        // Cancels any older walk still running on a worker thread.
+        let guard = self.file_cancel.next();
 
         // Drop results for the previous query immediately: they must not be
         // launched by an Enter that arrives before the new search completes.
@@ -1371,7 +1375,7 @@ impl Shell {
 
         let (tx, rx) = async_channel::bounded::<Vec<file_search::FileHit>>(1);
         std::thread::spawn(move || {
-            let results = file_search::search(&query_owned);
+            let results = file_search::search(&query_owned, &guard);
             let _ = tx.send_blocking(results);
         });
 
