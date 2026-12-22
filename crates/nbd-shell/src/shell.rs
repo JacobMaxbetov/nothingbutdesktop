@@ -75,7 +75,8 @@ pub struct Shell {
     theme: Rc<ThemeContext>,
     dock: Dock,
     dock_revealer: gtk::Revealer,
-    dock_prefs: RefCell<Prefs>,
+    prefs: RefCell<Prefs>,
+    save_debounce: RefCell<Option<glib::SourceId>>,
     dock_controls: DockControls,
     dock_pointer_near: Cell<bool>,
     launcher: Rc<Launcher>,
@@ -118,7 +119,7 @@ impl Shell {
     pub fn new(app: &gtk::Application, config: Config) -> Rc<Self> {
         let theme = ThemeContext::new(config.theme);
         let tokens = theme.get();
-        let dock_prefs = Prefs::load();
+        let prefs = Prefs::load();
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -286,7 +287,7 @@ impl Shell {
                 "Place dock at {}",
                 position.as_str()
             ))]);
-            button.set_active(position == dock_prefs.dock.position);
+            button.set_active(position == prefs.dock.position);
             dock_position_row.append(&button);
             dock_buttons.push((position, button));
         }
@@ -294,23 +295,23 @@ impl Shell {
         let dock_icon_row = gtk::Box::new(gtk::Orientation::Horizontal, tokens.spacing.s2);
         dock_icon_row.append(&caption("ICON", "nbd-cc-title"));
         let dock_icon_scale = slider(f64::from(MIN_ICON_SIZE), f64::from(MAX_ICON_SIZE), 2.0);
-        dock_icon_scale.set_value(f64::from(dock_prefs.dock.icon_size));
+        dock_icon_scale.set_value(f64::from(prefs.dock.icon_size));
         dock_icon_scale.update_property(&[gtk::accessible::Property::Label("Dock icon size")]);
         dock_icon_row.append(&dock_icon_scale);
         let dock_icon_value =
-            label_with_class(&format!("{}px", dock_prefs.dock.icon_size), "nbd-cc-meta");
+            label_with_class(&format!("{}px", prefs.dock.icon_size), "nbd-cc-meta");
         dock_icon_row.append(&dock_icon_value);
         content.append(&dock_icon_row);
 
         let dock_auto_hide = gtk::CheckButton::with_label("Auto-hide dock");
         dock_auto_hide.add_css_class("nbd-menu-item");
-        dock_auto_hide.set_active(dock_prefs.dock.auto_hide);
+        dock_auto_hide.set_active(prefs.dock.auto_hide);
         dock_auto_hide.update_property(&[gtk::accessible::Property::Label("Auto-hide dock")]);
         content.append(&dock_auto_hide);
 
         let dock_only_running = gtk::CheckButton::with_label("Only running apps");
         dock_only_running.add_css_class("nbd-menu-item");
-        dock_only_running.set_active(dock_prefs.dock.only_running);
+        dock_only_running.set_active(prefs.dock.only_running);
         dock_only_running.update_property(&[gtk::accessible::Property::Label("Only running apps")]);
         content.append(&dock_only_running);
 
@@ -453,17 +454,17 @@ impl Shell {
         overlay.set_child(Some(&main_column));
 
         let dock = Dock::new(&tokens);
-        dock.set_position(dock_prefs.dock.position);
-        dock.set_icon_size(dock_prefs.dock.icon_size);
+        dock.set_position(prefs.dock.position);
+        dock.set_icon_size(prefs.dock.icon_size);
 
         let dock_revealer = gtk::Revealer::new();
         dock_revealer.set_child(Some(dock.widget()));
         // Anchor the revealer to the same edge as the dock so it only covers
         // the dock area and never intercepts input meant for the panel.
-        apply_revealer_anchor(&dock_revealer, dock_prefs.dock.position);
-        dock_revealer.set_transition_type(revealer_transition(dock_prefs.dock.position));
+        apply_revealer_anchor(&dock_revealer, prefs.dock.position);
+        dock_revealer.set_transition_type(revealer_transition(prefs.dock.position));
         dock_revealer.set_transition_duration(tokens.motion.ms(MotionStep::Normal));
-        dock_revealer.set_reveal_child(!dock_prefs.dock.auto_hide);
+        dock_revealer.set_reveal_child(!prefs.dock.auto_hide);
         overlay.add_overlay(&dock_revealer);
         dock_revealer.set_visible(config.show_dock);
 
@@ -735,6 +736,9 @@ impl Shell {
                     let mut t = shell.theme.get();
                     t.reduced_decoration = button.is_active();
                     shell.theme.set(t);
+                    shell.prefs.borrow_mut().appearance.reduced_decoration =
+                        Some(button.is_active());
+                    shell.save_prefs();
                 }
             });
 
@@ -747,6 +751,8 @@ impl Shell {
                     let mut t = shell.theme.get();
                     t.motion.reduced = button.is_active();
                     shell.theme.set(t);
+                    shell.prefs.borrow_mut().appearance.reduced_motion = Some(button.is_active());
+                    shell.save_prefs();
                 }
             });
 
@@ -797,7 +803,8 @@ impl Shell {
                 theme,
                 dock,
                 dock_revealer,
-                dock_prefs: RefCell::new(dock_prefs),
+                prefs: RefCell::new(prefs),
+                save_debounce: RefCell::new(None),
                 dock_controls: DockControls {
                     buttons: dock_buttons,
                     icon_scale: dock_icon_scale,
@@ -881,9 +888,18 @@ impl Shell {
         let weak_close = Rc::downgrade(&shell);
         shell.window.connect_close_request(move |_| {
             if let Some(shell) = weak_close.upgrade() {
+                shell.flush_prefs();
                 shell.window.application().unwrap().quit();
             }
             glib::Propagation::Stop
+        });
+
+        // Persist debounced changes even when quitting via Ctrl+Q.
+        let weak_flush = Rc::downgrade(&shell);
+        app.connect_shutdown(move |_| {
+            if let Some(shell) = weak_flush.upgrade() {
+                shell.flush_prefs();
+            }
         });
 
         shell.load_apps(config.show_dock);
@@ -1187,18 +1203,12 @@ impl Shell {
         *self.apps.borrow_mut() = apps.clone();
 
         // Resolve pinned apps: explicit user choice, or the built-in defaults.
-        let pinned = self
-            .dock_prefs
-            .borrow()
-            .dock
-            .pinned
-            .clone()
-            .unwrap_or_else(|| {
-                apps::dock_apps(&apps, 6)
-                    .into_iter()
-                    .map(|app| app.id.clone())
-                    .collect()
-            });
+        let pinned = self.prefs.borrow().dock.pinned.clone().unwrap_or_else(|| {
+            apps::dock_apps(&apps, 6)
+                .into_iter()
+                .map(|app| app.id.clone())
+                .collect()
+        });
         *self.pinned.borrow_mut() = pinned;
 
         self.sync_favorites();
@@ -1278,7 +1288,7 @@ impl Shell {
         }
 
         self.dock
-            .set_only_running(self.dock_prefs.borrow().dock.only_running);
+            .set_only_running(self.prefs.borrow().dock.only_running);
     }
 
     fn show_dock_menu(self: &Rc<Self>, parent: &gtk::Button, app_id: &str) {
@@ -1344,16 +1354,16 @@ impl Shell {
             list.retain(|id| id != app_id);
         }
         *self.pinned.borrow_mut() = list.clone();
-        self.dock_prefs.borrow_mut().dock.pinned = Some(list);
-        self.save_dock_prefs();
+        self.prefs.borrow_mut().dock.pinned = Some(list);
+        self.save_prefs();
         self.sync_favorites();
         self.rebuild_dock();
     }
 
     fn set_dock_only_running(&self, enabled: bool) {
         self.dock.set_only_running(enabled);
-        self.dock_prefs.borrow_mut().dock.only_running = enabled;
-        self.save_dock_prefs();
+        self.prefs.borrow_mut().dock.only_running = enabled;
+        self.save_prefs();
     }
 
     /// Runs a bounded file search off the main thread; stale results are
@@ -1583,6 +1593,8 @@ impl Shell {
 
     fn set_mode(&self, mode: ThemeMode) {
         self.theme.set_mode(mode);
+        self.prefs.borrow_mut().appearance.theme = Some(mode);
+        self.save_prefs();
     }
 
     /// Shows a transient toast for a new notification. Critical notifications
@@ -1748,36 +1760,59 @@ impl Shell {
         apply_revealer_anchor(&self.dock_revealer, position);
         self.dock_revealer
             .set_transition_type(revealer_transition(position));
-        self.dock_prefs.borrow_mut().dock.position = position;
-        self.save_dock_prefs();
+        self.prefs.borrow_mut().dock.position = position;
+        self.save_prefs();
         self.sync_dock_controls();
         self.update_dock_reveal();
     }
 
-    fn set_dock_icon_size(&self, size: i32) {
+    fn set_dock_icon_size(self: &Rc<Self>, size: i32) {
         let size = size.clamp(MIN_ICON_SIZE, MAX_ICON_SIZE);
         self.dock.set_icon_size(size);
-        self.dock_prefs.borrow_mut().dock.icon_size = size;
-        self.save_dock_prefs();
+        self.prefs.borrow_mut().dock.icon_size = size;
+        // The slider emits a change per pixel: coalesce the disk writes.
+        self.schedule_save_prefs();
         self.dock_controls.icon_value.set_text(&format!("{size}px"));
     }
 
     fn set_dock_auto_hide(&self, enabled: bool) {
-        self.dock_prefs.borrow_mut().dock.auto_hide = enabled;
-        self.save_dock_prefs();
+        self.prefs.borrow_mut().dock.auto_hide = enabled;
+        self.save_prefs();
         self.update_dock_reveal();
     }
 
-    fn save_dock_prefs(&self) {
-        if let Err(err) = self.dock_prefs.borrow().save() {
+    /// Coalesces rapid preference changes (slider drags) into one write.
+    fn schedule_save_prefs(self: &Rc<Self>) {
+        if let Some(id) = self.save_debounce.borrow_mut().take() {
+            id.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            if let Some(shell) = weak.upgrade() {
+                *shell.save_debounce.borrow_mut() = None;
+                shell.save_prefs();
+            }
+        });
+        *self.save_debounce.borrow_mut() = Some(id);
+    }
+
+    fn save_prefs(&self) {
+        if let Err(err) = self.prefs.borrow().save() {
             eprintln!("NBD: cannot save preferences: {err}");
+        }
+    }
+
+    /// Writes any pending debounced preferences immediately (on exit).
+    fn flush_prefs(&self) {
+        if self.save_debounce.borrow_mut().take().is_some() {
+            self.save_prefs();
         }
     }
 
     fn sync_dock_controls(&self) {
         let controls = &self.dock_controls;
         controls.updating.set(true);
-        let prefs = self.dock_prefs.borrow();
+        let prefs = self.prefs.borrow();
         for (position, button) in &controls.buttons {
             button.set_active(*position == prefs.dock.position);
         }
@@ -1795,7 +1830,7 @@ impl Shell {
     /// Tracks pointer movement for dock auto-hide. Reveals the dock near its
     /// screen edge; hides it again when the pointer leaves.
     fn on_pointer_motion(&self, x: f64, y: f64) {
-        if !self.dock_prefs.borrow().dock.auto_hide {
+        if !self.prefs.borrow().dock.auto_hide {
             return;
         }
         let near = self.pointer_near_dock(x, y);
@@ -1808,7 +1843,7 @@ impl Shell {
     fn pointer_near_dock(&self, x: f64, y: f64) -> bool {
         let width = f64::from(self.window.width());
         let height = f64::from(self.window.height());
-        let position = self.dock_prefs.borrow().dock.position;
+        let position = self.prefs.borrow().dock.position;
         let dock_width = f64::from(self.dock.widget().width());
         let dock_height = f64::from(self.dock.widget().height());
         let margin = f64::from(self.theme.get().spacing.s4 * 3);
@@ -1821,7 +1856,7 @@ impl Shell {
     }
 
     fn update_dock_reveal(&self) {
-        let auto_hide = self.dock_prefs.borrow().dock.auto_hide;
+        let auto_hide = self.prefs.borrow().dock.auto_hide;
         if !auto_hide {
             self.dock_revealer.set_reveal_child(true);
             return;

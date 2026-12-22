@@ -99,6 +99,11 @@ icon-size = 24        # 16..48
 auto-hide = false
 only-running = false
 pinned = ["firefox.desktop", "org.gnome.Terminal.desktop"]
+
+[appearance]
+theme = "dark"              # dark | light | high-contrast
+reduced-motion = false
+reduced-decoration = false
 ```
 
 `pinned` is optional; when absent the built-in default set is used. Pin or
@@ -107,7 +112,9 @@ favorite in the Super menu).
 
 The file is optional; unknown keys and malformed values are ignored and
 defaults are used, so a hand-edited file can never prevent the shell from
-starting.
+starting. Writes are atomic and update known keys in place, preserving
+comments and unknown settings. Command-line flags win over saved values,
+which win over desktop-wide settings.
 
 ## Keyboard shortcuts
 

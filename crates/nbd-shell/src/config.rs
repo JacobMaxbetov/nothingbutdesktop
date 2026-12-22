@@ -4,6 +4,8 @@ use clap::Parser;
 use gio::prelude::SettingsExt;
 use nbd_tokens::{NbdTheme, ThemeMode};
 
+use crate::prefs::Prefs;
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "nbd-shell",
@@ -56,7 +58,10 @@ pub struct Config {
 
 impl Config {
     pub fn from_args(args: Args) -> Self {
-        let requested_theme = args.theme;
+        let saved = Prefs::load();
+        // Command line wins over saved choices; saved choices win over the
+        // desktop color scheme.
+        let requested_theme = args.theme.or(saved.appearance.theme);
         let mut theme = NbdTheme::new(requested_theme.unwrap_or(ThemeMode::Dark));
 
         // Respect desktop-wide accessibility and appearance settings where
@@ -87,8 +92,12 @@ impl Config {
             theme = theme.with_text_scale(scale);
         }
 
-        theme = theme.with_reduced_motion(args.reduced_motion);
-        theme = theme.with_reduced_decoration(args.reduced_decoration);
+        theme = theme.with_reduced_motion(
+            args.reduced_motion || saved.appearance.reduced_motion.unwrap_or(false),
+        );
+        theme = theme.with_reduced_decoration(
+            args.reduced_decoration || saved.appearance.reduced_decoration.unwrap_or(false),
+        );
 
         for issue in theme.validate() {
             eprintln!("NBD theme warning: {}", issue.message);
