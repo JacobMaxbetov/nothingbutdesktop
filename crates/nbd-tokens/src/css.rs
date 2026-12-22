@@ -677,10 +677,6 @@ window, .nbd-window {{
     padding: 1px 4px;
 }}
 
-.nbd-toasts {{
-    margin-top: {s12}px;
-    margin-right: {s4}px;
-}}
 "#,
         mode = theme.mode.as_str(),
         bg = c.background.to_hex(),
@@ -710,7 +706,6 @@ window, .nbd-window {{
         s4 = s.s4,
         s5 = s.s5,
         s6 = s.s6,
-        s12 = s.s12,
         dot = s.s1 + 2,
         panel_h = s.s10,
         launcher_min = s.s16 * 8,

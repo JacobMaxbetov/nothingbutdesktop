@@ -44,10 +44,13 @@ Implemented so far:
       application opening.
 - [x] Event-driven system integration: panel network and battery indicators
       update from D-Bus property signals instead of polling.
+- [x] Optional native layer surfaces (`layer-shell` feature): background,
+      panel, dock, toasts, and Super menu as separate `wlr-layer-shell`
+      surfaces with per-monitor placement and hot-plug handling.
 
 Later milestones (per `DESIGN.md`): widget framework, full settings
-application, window management/compositor integration, and layer-shell
-panels (requires `gtk4-layer-shell`, not yet available in this environment).
+application, window management/compositor integration, one panel per
+monitor, foreign-toplevel window tracking, and a global Super shortcut.
 
 ## Architecture
 
@@ -83,11 +86,38 @@ cargo run -p nbd-shell -- --theme high-contrast
 cargo run -p nbd-shell -- --reduced-motion --reduced-decoration
 cargo run -p nbd-shell -- --text-scale 1.25 --dot-scale 1.15
 cargo run -p nbd-shell -- --windowed      # regular window, for development
+cargo run -p nbd-shell -- --monitor 1     # second output (layer mode)
 ```
 
 Respects `org.gnome.desktop.interface` `text-scaling-factor` and
 `color-scheme`, and GTK's `gtk-enable-animations` setting, unless overridden
 on the command line.
+
+## Layer surfaces (optional)
+
+By default NBD is one regular window. On a Wayland compositor that supports
+`wlr-layer-shell` (KWin, Sway, Hyprland, ...) the `layer-shell` feature gives
+the background, panel, dock, toasts, and Super menu their own surfaces:
+
+```sh
+# gtk4-layer-shell must be installed (distro package or built from source)
+cargo build -p nbd-shell --features layer-shell
+cargo run -p nbd-shell --features layer-shell
+```
+
+If the library lives in a non-standard prefix, point the build and runtime at
+it:
+
+```sh
+export PKG_CONFIG_PATH="$prefix/lib/x86_64-linux-gnu/pkgconfig"
+export LD_LIBRARY_PATH="$prefix/lib/x86_64-linux-gnu"
+```
+
+The surfaces are placed on the output selected with `--monitor N` (default 0)
+and are re-anchored when monitors are plugged or unplugged. One panel and dock
+per monitor is not implemented yet. `--windowed` always keeps the single-window
+layout, and on compositors without layer-shell support the shell falls back to
+it automatically.
 
 ## Configuration
 

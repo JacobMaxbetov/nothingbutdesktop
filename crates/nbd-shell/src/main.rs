@@ -3,6 +3,7 @@
 mod apps;
 mod config;
 mod file_search;
+mod layer_shell;
 mod notifications;
 mod prefs;
 mod shell;

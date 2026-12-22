@@ -17,6 +17,7 @@ use nbd_ui::widgets::{
 use crate::apps::{self, AppEntry};
 use crate::config::Config;
 use crate::file_search;
+use crate::layer_shell;
 use crate::notifications::{self, NotificationServer};
 use crate::prefs::{Prefs, MAX_ICON_SIZE, MIN_ICON_SIZE};
 use crate::system::{self, Brightness};
@@ -72,6 +73,12 @@ const MAX_TOASTS: usize = 4;
 
 pub struct Shell {
     window: gtk::ApplicationWindow,
+    /// True when the shell runs as separate Wayland layer surfaces.
+    layered: bool,
+    panel_window: Option<gtk::ApplicationWindow>,
+    dock_window: Option<gtk::ApplicationWindow>,
+    launcher_window: Option<gtk::ApplicationWindow>,
+    toast_window: Option<gtk::ApplicationWindow>,
     theme: Rc<ThemeContext>,
     dock: Dock,
     dock_revealer: gtk::Revealer,
@@ -122,14 +129,25 @@ impl Shell {
         let tokens = theme.get();
         let prefs = Prefs::load();
 
-        let window = gtk::ApplicationWindow::builder()
-            .application(app)
-            .decorated(false)
-            .build();
+        let app_handle = app.clone();
+        let new_window = move || {
+            gtk::ApplicationWindow::builder()
+                .application(&app_handle)
+                .decorated(false)
+                .build()
+        };
+
+        // Layer surfaces are used on Wayland compositors that support them;
+        // --windowed (start_fullscreen == false) always keeps one window.
+        let layered = config.start_fullscreen && layer_shell::is_supported();
+
+        let window = new_window();
         window.add_css_class("nbd-window");
-        window.set_default_size(1280, 800);
-        if config.start_fullscreen {
-            window.fullscreen();
+        if !layered {
+            window.set_default_size(1280, 800);
+            if config.start_fullscreen {
+                window.fullscreen();
+            }
         }
 
         // Top panel
@@ -464,49 +482,188 @@ impl Shell {
         let clock = ClockWidget::new(&theme, initial_scale);
         desktop_overlay.add_overlay(clock.widget());
 
-        let desktop = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        desktop.set_hexpand(true);
-        desktop.set_vexpand(true);
-        desktop.append(&desktop_overlay);
-
-        let main_column = ResponsiveBox::new(gtk::Orientation::Vertical, 0);
-        main_column.append(&panel);
-        main_column.append(&desktop);
-
-        let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&main_column));
-
         let dock = Dock::new(&tokens);
         dock.set_position(prefs.dock.position);
         dock.set_icon_size(prefs.dock.icon_size);
 
         let dock_revealer = gtk::Revealer::new();
         dock_revealer.set_child(Some(dock.widget()));
-        // Anchor the revealer to the same edge as the dock so it only covers
-        // the dock area and never intercepts input meant for the panel.
-        apply_revealer_anchor(&dock_revealer, prefs.dock.position);
         dock_revealer.set_transition_type(revealer_transition(prefs.dock.position));
         dock_revealer.set_transition_duration(tokens.motion.ms(MotionStep::Normal));
         dock_revealer.set_reveal_child(!prefs.dock.auto_hide);
-        overlay.add_overlay(&dock_revealer);
         dock_revealer.set_visible(config.show_dock);
 
         let launcher_backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
         launcher_backdrop.add_css_class("nbd-backdrop");
         launcher_backdrop.set_visible(false);
-        overlay.add_overlay(&launcher_backdrop);
 
         let launcher = Launcher::new(&theme);
         launcher.widget().set_visible(false);
-        overlay.add_overlay(launcher.widget());
 
         let toasts = gtk::Box::new(gtk::Orientation::Vertical, tokens.spacing.s2);
         toasts.add_css_class("nbd-toasts");
         toasts.set_halign(gtk::Align::End);
         toasts.set_valign(gtk::Align::Start);
-        overlay.add_overlay(&toasts);
 
-        window.set_child(Some(&overlay));
+        // In layered mode every part of the shell gets its own surface; in
+        // windowed mode they are stacked in one window with an Overlay.
+        let (panel_window, dock_window, launcher_window, toast_window, clock_width_source) =
+            if layered {
+                // Background: wallpaper and clock behind every window.
+                init_layer(
+                    &window,
+                    "nbd-background",
+                    layer_shell::Layer::Background,
+                    layer_shell::KeyboardMode::None,
+                );
+                for edge in [
+                    layer_shell::Edge::Left,
+                    layer_shell::Edge::Right,
+                    layer_shell::Edge::Top,
+                    layer_shell::Edge::Bottom,
+                ] {
+                    layer_shell::set_anchor(&window, edge, true);
+                }
+                layer_shell::set_exclusive_zone(&window, 0);
+                let background_column = ResponsiveBox::new(gtk::Orientation::Vertical, 0);
+                background_column.append(&desktop_overlay);
+                window.set_child(Some(&background_column));
+
+                // Panel: its own surface, reserving its height.
+                let panel_window = new_window();
+                panel_window.add_css_class("nbd-layer-window");
+                init_layer(
+                    &panel_window,
+                    "nbd-panel",
+                    layer_shell::Layer::Top,
+                    layer_shell::KeyboardMode::OnDemand,
+                );
+                layer_shell::set_anchor(&panel_window, layer_shell::Edge::Top, true);
+                layer_shell::set_anchor(&panel_window, layer_shell::Edge::Left, true);
+                layer_shell::set_anchor(&panel_window, layer_shell::Edge::Right, true);
+                layer_shell::auto_exclusive_zone(&panel_window);
+                panel_window.set_child(Some(&panel));
+
+                // Dock: one edge, margin and exclusive zone kept in sync.
+                let dock_window = new_window();
+                dock_window.add_css_class("nbd-layer-window");
+                init_layer(
+                    &dock_window,
+                    "nbd-dock",
+                    layer_shell::Layer::Top,
+                    layer_shell::KeyboardMode::OnDemand,
+                );
+                apply_dock_layer(
+                    &dock_window,
+                    &dock,
+                    &dock_revealer,
+                    prefs.dock.position,
+                    prefs.dock.auto_hide,
+                    tokens.spacing.s6,
+                );
+                dock_window.set_child(Some(&dock_revealer));
+
+                // Launcher: full-screen overlay shown only while open.
+                let launcher_window = new_window();
+                launcher_window.add_css_class("nbd-layer-window");
+                init_layer(
+                    &launcher_window,
+                    "nbd-launcher",
+                    layer_shell::Layer::Overlay,
+                    layer_shell::KeyboardMode::None,
+                );
+                for edge in [
+                    layer_shell::Edge::Left,
+                    layer_shell::Edge::Right,
+                    layer_shell::Edge::Top,
+                    layer_shell::Edge::Bottom,
+                ] {
+                    layer_shell::set_anchor(&launcher_window, edge, true);
+                }
+                layer_shell::set_exclusive_zone(&launcher_window, 0);
+                let launcher_overlay = gtk::Overlay::new();
+                launcher_overlay.set_child(Some(&launcher_backdrop));
+                launcher_overlay.add_overlay(launcher.widget());
+                launcher_window.set_child(Some(&launcher_overlay));
+                launcher_window.set_visible(false);
+
+                // Toasts: small overlay in the top-right corner.
+                let toast_window = new_window();
+                toast_window.add_css_class("nbd-layer-window");
+                init_layer(
+                    &toast_window,
+                    "nbd-toasts",
+                    layer_shell::Layer::Overlay,
+                    layer_shell::KeyboardMode::None,
+                );
+                layer_shell::set_anchor(&toast_window, layer_shell::Edge::Top, true);
+                layer_shell::set_anchor(&toast_window, layer_shell::Edge::Right, true);
+                layer_shell::set_margin(&toast_window, layer_shell::Edge::Top, tokens.spacing.s10);
+                layer_shell::set_margin(&toast_window, layer_shell::Edge::Right, tokens.spacing.s4);
+                layer_shell::set_exclusive_zone(&toast_window, 0);
+                toast_window.set_child(Some(&toasts));
+                toast_window.set_visible(false);
+
+                (
+                    Some(panel_window),
+                    Some(dock_window),
+                    Some(launcher_window),
+                    Some(toast_window),
+                    background_column,
+                )
+            } else {
+                let desktop = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                desktop.set_hexpand(true);
+                desktop.set_vexpand(true);
+                desktop.append(&desktop_overlay);
+
+                let main_column = ResponsiveBox::new(gtk::Orientation::Vertical, 0);
+                main_column.append(&panel);
+                main_column.append(&desktop);
+
+                let overlay = gtk::Overlay::new();
+                overlay.set_child(Some(&main_column));
+                // Keep the revealer anchored to the dock edge; as a full-window
+                // overlay child it would otherwise swallow panel clicks.
+                apply_revealer_anchor(&dock_revealer, prefs.dock.position);
+                overlay.add_overlay(&dock_revealer);
+                overlay.add_overlay(&launcher_backdrop);
+                overlay.add_overlay(launcher.widget());
+                overlay.add_overlay(&toasts);
+                toasts.set_margin_top(tokens.spacing.s12);
+                toasts.set_margin_end(tokens.spacing.s4);
+
+                window.set_child(Some(&overlay));
+
+                (None, None, None, None, main_column)
+            };
+
+        // Place every layer surface on the requested monitor and follow
+        // monitor hot-plug (GDK exposes outputs as a ListModel).
+        if layered {
+            if let Some(display) = gtk::gdk::Display::default() {
+                let mut layer_windows = vec![window.clone()];
+                for window in [&panel_window, &dock_window, &launcher_window, &toast_window]
+                    .into_iter()
+                    .flatten()
+                {
+                    layer_windows.push(window.clone());
+                }
+                let monitor_index = config.monitor;
+                if let Some(monitor) = monitor_at(&display, monitor_index) {
+                    for window in &layer_windows {
+                        layer_shell::set_monitor(window, &monitor);
+                    }
+                }
+                display.monitors().connect_items_changed(move |_, _, _, _| {
+                    if let Some(monitor) = monitor_at(&display, monitor_index) {
+                        for window in &layer_windows {
+                            layer_shell::set_monitor(window, &monitor);
+                        }
+                    }
+                });
+            }
+        }
 
         let shell = Rc::new_cyclic(|weak: &Weak<Shell>| {
             // Launcher from the Dock
@@ -652,7 +809,16 @@ impl Shell {
             let weak_motion = weak.clone();
             motion.connect_motion(move |_, x, y| {
                 if let Some(shell) = weak_motion.upgrade() {
-                    shell.on_pointer_motion(x, y);
+                    if shell.layered {
+                        // The dock surface is only as large as the dock area,
+                        // so any motion inside it means the pointer is near.
+                        if shell.prefs.borrow().dock.auto_hide && !shell.dock_pointer_near.get() {
+                            shell.dock_pointer_near.set(true);
+                            shell.update_dock_reveal();
+                        }
+                    } else {
+                        shell.on_pointer_motion(x, y);
+                    }
                 }
             });
             let weak_leave = weak.clone();
@@ -662,7 +828,11 @@ impl Shell {
                     shell.update_dock_reveal();
                 }
             });
-            window.add_controller(motion);
+            if let Some(dock_window) = &dock_window {
+                dock_window.add_controller(motion);
+            } else {
+                window.add_controller(motion);
+            }
 
             let weak_focus = weak.clone();
             dock.widget().connect_has_focus_notify(move |_| {
@@ -804,7 +974,7 @@ impl Shell {
             window.add_controller(key);
 
             let weak_scale = weak.clone();
-            main_column.connect_width(move |width| {
+            clock_width_source.connect_width(move |width| {
                 if let Some(shell) = weak_scale.upgrade() {
                     let scale = (f64::from(width) / 1280.0).clamp(0.6, 1.25) * shell.dot_scale;
                     if (scale - shell.last_clock_scale.get()).abs() > 0.02 {
@@ -823,6 +993,11 @@ impl Shell {
 
             Shell {
                 window,
+                layered,
+                panel_window,
+                dock_window,
+                launcher_window,
+                toast_window,
                 theme,
                 dock,
                 dock_revealer,
@@ -888,7 +1063,7 @@ impl Shell {
             }
         });
 
-        // Window actions and keyboard accelerators
+        // Application actions so shortcuts work whichever surface has focus.
         let launcher_action = gio::SimpleAction::new("launcher", None);
         let weak_action = Rc::downgrade(&shell);
         launcher_action.connect_activate(move |_, _| {
@@ -896,27 +1071,30 @@ impl Shell {
                 shell.toggle_launcher();
             }
         });
-        shell.window.add_action(&launcher_action);
+        app.add_action(&launcher_action);
 
         let quit_action = gio::SimpleAction::new("quit", None);
         let app_handle = app.clone();
         quit_action.connect_activate(move |_, _| app_handle.quit());
-        shell.window.add_action(&quit_action);
+        app.add_action(&quit_action);
 
         app.set_accels_for_action(
-            "win.launcher",
+            "app.launcher",
             &["<Primary>space", "<Alt>space", "<Super>space", "<Super>s"],
         );
-        app.set_accels_for_action("win.quit", &["<Primary>q"]);
+        app.set_accels_for_action("app.quit", &["<Primary>q"]);
 
-        let weak_close = Rc::downgrade(&shell);
-        shell.window.connect_close_request(move |_| {
-            if let Some(shell) = weak_close.upgrade() {
-                shell.flush_prefs();
-                shell.window.application().unwrap().quit();
-            }
-            glib::Propagation::Stop
-        });
+        // Closing any NBD surface ends the shell.
+        for window in shell.windows() {
+            let weak_close = Rc::downgrade(&shell);
+            window.connect_close_request(move |_| {
+                if let Some(shell) = weak_close.upgrade() {
+                    shell.flush_prefs();
+                    shell.window.application().unwrap().quit();
+                }
+                glib::Propagation::Stop
+            });
+        }
 
         // Persist debounced changes even when quitting via Ctrl+Q.
         let weak_flush = Rc::downgrade(&shell);
@@ -936,10 +1114,49 @@ impl Shell {
         shell
     }
 
-    /// Brings the (single) shell window to the front, e.g. when the
-    /// application is launched again while already running.
+    /// Brings the shell surfaces to the front, e.g. when the application is
+    /// launched again while already running.
     pub fn present(&self) {
         self.window.present();
+        if let Some(panel) = &self.panel_window {
+            panel.present();
+        }
+        if let Some(dock) = &self.dock_window {
+            // is_visible() checks ancestors too, and the window is not mapped
+            // yet at this point.
+            if self.dock_revealer.get_visible() {
+                dock.present();
+            }
+        }
+    }
+
+    /// Every mapped application window of the shell.
+    fn windows(&self) -> Vec<&gtk::ApplicationWindow> {
+        let mut windows = vec![&self.window];
+        for window in [
+            &self.panel_window,
+            &self.dock_window,
+            &self.launcher_window,
+            &self.toast_window,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            windows.push(window);
+        }
+        windows
+    }
+
+    /// The widget that currently has focus in whichever surface is active.
+    fn focused_widget(&self) -> Option<gtk::Widget> {
+        for window in self.windows() {
+            if window.is_active() {
+                if let Some(focus) = gtk::prelude::RootExt::focus(window) {
+                    return Some(focus);
+                }
+            }
+        }
+        None
     }
 
     /// Keeps the panel network and battery indicators event-driven: values
@@ -1572,11 +1789,16 @@ impl Shell {
             self.launcher.focus_entry();
             return;
         }
-        *self.previous_focus.borrow_mut() = gtk::prelude::RootExt::focus(&self.window);
+        *self.previous_focus.borrow_mut() = self.focused_widget();
         self.launcher.reset();
         self.launcher.widget().set_sensitive(true);
         self.launcher_backdrop.set_visible(true);
         self.launcher.widget().set_visible(true);
+        if let Some(window) = &self.launcher_window {
+            // The launcher surface owns the keyboard only while it is open.
+            layer_shell::set_keyboard_mode(window, layer_shell::KeyboardMode::Exclusive);
+            window.present();
+        }
         self.launcher_open.set(true);
         self.launcher.focus_entry();
 
@@ -1634,6 +1856,10 @@ impl Shell {
         self.launcher.widget().set_sensitive(true);
         self.launcher.widget().remove_css_class("nbd-fade-out");
         self.launcher_backdrop.remove_css_class("nbd-fade-out");
+        if let Some(window) = &self.launcher_window {
+            layer_shell::set_keyboard_mode(window, layer_shell::KeyboardMode::None);
+            window.set_visible(false);
+        }
     }
 
     fn cancel_close_timer(&self) {
@@ -1688,6 +1914,9 @@ impl Shell {
 
         let widget = card.widget().clone();
         self.toasts.prepend(&widget);
+        if let Some(window) = &self.toast_window {
+            window.present();
+        }
         self.toast_order.borrow_mut().push_front(id);
         self.toast_cards.borrow_mut().insert(
             id,
@@ -1735,13 +1964,20 @@ impl Shell {
     }
 
     fn remove_toast(&self, id: u32) {
-        if let Some(entry) = self.toast_cards.borrow_mut().remove(&id) {
+        let entry = self.toast_cards.borrow_mut().remove(&id);
+        if let Some(entry) = entry {
             if let Some(timer) = entry.timer {
                 timer.remove();
             }
             entry.widget.unparent();
         }
         self.toast_order.borrow_mut().retain(|queued| *queued != id);
+        let empty = self.toast_cards.borrow().is_empty();
+        if empty {
+            if let Some(window) = &self.toast_window {
+                window.set_visible(false);
+            }
+        }
     }
 
     /// Rebuilds the notification center list and the panel badge.
@@ -1814,6 +2050,7 @@ impl Shell {
         self.prefs.borrow_mut().dock.position = position;
         self.save_prefs();
         self.sync_dock_controls();
+        self.reapply_dock_layer();
         self.update_dock_reveal();
     }
 
@@ -1824,12 +2061,31 @@ impl Shell {
         // The slider emits a change per pixel: coalesce the disk writes.
         self.schedule_save_prefs();
         self.dock_controls.icon_value.set_text(&format!("{size}px"));
+        self.reapply_dock_layer();
     }
 
     fn set_dock_auto_hide(&self, enabled: bool) {
         self.prefs.borrow_mut().dock.auto_hide = enabled;
         self.save_prefs();
+        self.reapply_dock_layer();
         self.update_dock_reveal();
+    }
+
+    /// Re-applies layer anchors, margins and exclusive zone after a dock
+    /// setting changed (no-op in windowed mode).
+    fn reapply_dock_layer(&self) {
+        let Some(window) = &self.dock_window else {
+            return;
+        };
+        let prefs = self.prefs.borrow();
+        apply_dock_layer(
+            window,
+            &self.dock,
+            &self.dock_revealer,
+            prefs.dock.position,
+            prefs.dock.auto_hide,
+            self.theme.get().spacing.s6,
+        );
     }
 
     /// Coalesces rapid preference changes (slider drags) into one write.
@@ -1912,7 +2168,11 @@ impl Shell {
             self.dock_revealer.set_reveal_child(true);
             return;
         }
-        let focused = gtk::prelude::RootExt::focus(&self.window)
+        let focused = self
+            .dock
+            .widget()
+            .root()
+            .and_then(|root| root.focus())
             .map(|widget| widget.is_ancestor(self.dock.widget()) || widget == *self.dock.widget())
             .unwrap_or(false);
         let revealed = self.dock_pointer_near.get() || focused;
@@ -1944,6 +2204,69 @@ fn confirm_session_action(
             worker::spawn(action, |_| {});
         }
     });
+}
+
+fn monitor_at(display: &gtk::gdk::Display, index: u32) -> Option<gtk::gdk::Monitor> {
+    display
+        .monitors()
+        .item(index)
+        .and_then(|item| item.downcast::<gtk::gdk::Monitor>().ok())
+}
+
+/// Configures a window as a layer surface before it is presented.
+fn init_layer(
+    window: &gtk::ApplicationWindow,
+    namespace: &str,
+    layer: layer_shell::Layer,
+    keyboard: layer_shell::KeyboardMode,
+) {
+    layer_shell::init(window);
+    layer_shell::set_namespace(window, namespace);
+    layer_shell::set_layer(window, layer);
+    layer_shell::set_keyboard_mode(window, keyboard);
+}
+
+/// Anchors the dock surface to the configured edge and keeps its exclusive
+/// zone in sync. With auto-hide the zone is released, but the surface keeps
+/// the dock's size so pointer motion over the hidden dock can reveal it.
+fn apply_dock_layer(
+    window: &gtk::ApplicationWindow,
+    dock: &Dock,
+    revealer: &gtk::Revealer,
+    position: DockPosition,
+    auto_hide: bool,
+    margin: i32,
+) {
+    for edge in [
+        layer_shell::Edge::Left,
+        layer_shell::Edge::Right,
+        layer_shell::Edge::Top,
+        layer_shell::Edge::Bottom,
+    ] {
+        layer_shell::set_anchor(window, edge, false);
+        layer_shell::set_margin(window, edge, 0);
+    }
+
+    let (edge, orientation) = match position {
+        DockPosition::Bottom => (layer_shell::Edge::Bottom, gtk::Orientation::Vertical),
+        DockPosition::Top => (layer_shell::Edge::Top, gtk::Orientation::Vertical),
+        DockPosition::Left => (layer_shell::Edge::Left, gtk::Orientation::Horizontal),
+        DockPosition::Right => (layer_shell::Edge::Right, gtk::Orientation::Horizontal),
+    };
+    layer_shell::set_anchor(window, edge, true);
+    layer_shell::set_margin(window, edge, margin);
+
+    let extent = dock.widget().measure(orientation, -1).1;
+    if auto_hide {
+        layer_shell::set_exclusive_zone(window, 0);
+        match position {
+            DockPosition::Bottom | DockPosition::Top => revealer.set_size_request(-1, extent),
+            DockPosition::Left | DockPosition::Right => revealer.set_size_request(extent, -1),
+        }
+    } else {
+        layer_shell::set_exclusive_zone(window, extent + margin * 2);
+        revealer.set_size_request(-1, -1);
+    }
 }
 
 /// Keeps the revealer aligned with the dock edge so it only occupies the

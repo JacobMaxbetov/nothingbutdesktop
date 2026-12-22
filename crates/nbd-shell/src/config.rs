@@ -41,6 +41,10 @@ pub struct Args {
     /// Run in a regular window instead of fullscreen (development)
     #[arg(long)]
     pub windowed: bool,
+
+    /// Monitor index for the shell surfaces (0 is the first output)
+    #[arg(long, default_value_t = 0)]
+    pub monitor: u32,
 }
 
 fn parse_theme(value: &str) -> Result<ThemeMode, String> {
@@ -54,6 +58,7 @@ pub struct Config {
     pub dot_scale: f64,
     pub show_dock: bool,
     pub start_fullscreen: bool,
+    pub monitor: u32,
 }
 
 impl Config {
@@ -108,6 +113,7 @@ impl Config {
             dot_scale: args.dot_scale.clamp(0.5, 2.0),
             show_dock: !args.no_dock,
             start_fullscreen: !args.windowed,
+            monitor: args.monitor,
         }
     }
 }

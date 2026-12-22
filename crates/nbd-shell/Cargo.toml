@@ -17,3 +17,7 @@ glib.workspace = true
 gio.workspace = true
 clap.workspace = true
 async-channel = "2.5.0"
+
+[features]
+# Enables Wayland layer surfaces via the optional native gtk4-layer-shell.
+layer-shell = []
