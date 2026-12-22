@@ -21,6 +21,7 @@ use crate::layer_shell;
 use crate::notifications::{self, NotificationServer};
 use crate::prefs::{Prefs, MAX_ICON_SIZE, MIN_ICON_SIZE};
 use crate::system::{self, Brightness};
+use crate::windows;
 use crate::worker;
 
 const LAUNCHER_DOCK_ID: &str = "nbd:launcher";
@@ -1517,10 +1518,23 @@ impl Shell {
         self.dock
             .add_item(LAUNCHER_DOCK_ID.to_string(), launcher_item);
 
-        let mut ids: Vec<String> = self.pinned.borrow().clone();
+        // Pinned entries win over a running window of the same application
+        // even when the two desktop ids differ (e.g. an app pinned by its
+        // Flatpak id and launched through a wrapper).
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut ids: Vec<String> = Vec::new();
+        for id in self.pinned.borrow().iter() {
+            if let Some(app) = self.app_by_id(id) {
+                if seen.insert(app.identity()) {
+                    ids.push(id.clone());
+                }
+            }
+        }
         for id in self.running.borrow().iter() {
-            if !ids.contains(id) {
-                ids.push(id.clone());
+            if let Some(app) = self.app_by_id(id) {
+                if seen.insert(app.identity()) {
+                    ids.push(id.clone());
+                }
             }
         }
 
@@ -1698,9 +1712,13 @@ impl Shell {
         let probes: Vec<apps::AppProbe> = self.apps.borrow().iter().map(AppEntry::probe).collect();
         let weak = Rc::downgrade(self);
         worker::spawn(
-            move || {
-                let snapshot = apps::ProcessSnapshot::capture();
-                apps::running_ids(&probes, &snapshot)
+            move || match windows::list_windows() {
+                // Prefer real windows: background processes have none.
+                Some(open) => windows::running_ids(&probes, &open),
+                None => {
+                    let snapshot = apps::ProcessSnapshot::capture();
+                    apps::running_ids(&probes, &snapshot)
+                }
             },
             move |ids| {
                 if let Some(shell) = weak.upgrade() {

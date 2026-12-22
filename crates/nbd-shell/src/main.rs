@@ -8,6 +8,7 @@ mod notifications;
 mod prefs;
 mod shell;
 mod system;
+mod windows;
 mod worker;
 
 use clap::Parser;

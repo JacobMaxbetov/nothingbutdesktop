@@ -216,6 +216,31 @@ impl AppEntry {
             startup_wm_class: self.startup_wm_class.clone(),
         }
     }
+
+    /// Identity used to de-duplicate dock entries: the WM class when known,
+    /// otherwise the executable, otherwise the desktop id.
+    pub fn identity(&self) -> String {
+        identity_key(
+            self.startup_wm_class.as_deref(),
+            &self.info.executable(),
+            &self.id,
+        )
+    }
+}
+
+fn identity_key(startup_wm_class: Option<&str>, executable: &std::path::Path, id: &str) -> String {
+    if let Some(wm_class) = startup_wm_class {
+        if !wm_class.is_empty() {
+            return format!("wm:{}", wm_class.to_ascii_lowercase());
+        }
+    }
+    if let Some(name) = executable.file_name() {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        if !name.is_empty() {
+            return format!("exe:{name}");
+        }
+    }
+    format!("id:{id}")
 }
 
 /// Returns the ids of applications that currently have running processes.
@@ -323,5 +348,22 @@ mod tests {
         let snap = ProcessSnapshot::default();
         assert!(!snap.is_running("/usr/bin/firefox", "firefox.desktop", None));
         assert!(!snap.is_running("", "", None));
+    }
+
+    #[test]
+    fn identity_prefers_wm_class_then_executable() {
+        let path = std::path::Path::new("/usr/lib/firefox-esr/firefox-esr");
+        assert_eq!(
+            identity_key(Some("Firefox"), path, "firefox.desktop"),
+            "wm:firefox"
+        );
+        assert_eq!(
+            identity_key(None, path, "firefox.desktop"),
+            "exe:firefox-esr"
+        );
+        assert_eq!(
+            identity_key(Some(""), std::path::Path::new(""), "x.desktop"),
+            "id:x.desktop"
+        );
     }
 }
