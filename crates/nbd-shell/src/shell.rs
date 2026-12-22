@@ -346,17 +346,39 @@ impl Shell {
             ));
         }
         if system::can_reboot() {
+            let window_confirm = window.clone();
+            let popover_confirm = popover.clone();
             session_row.append(&icon_button(
                 &resolve_icon(&["system-reboot-symbolic", "system-reboot"]),
                 "Restart",
-                dismiss(system::reboot),
+                move || {
+                    confirm_session_action(
+                        &window_confirm,
+                        &popover_confirm,
+                        "Restart the computer?",
+                        "Open applications will be closed.",
+                        "Restart",
+                        system::reboot,
+                    )
+                },
             ));
         }
         if system::can_power_off() {
+            let window_confirm = window.clone();
+            let popover_confirm = popover.clone();
             session_row.append(&icon_button(
                 &resolve_icon(&["system-shutdown-symbolic", "system-shutdown"]),
                 "Shut down",
-                dismiss(system::power_off),
+                move || {
+                    confirm_session_action(
+                        &window_confirm,
+                        &popover_confirm,
+                        "Shut down the computer?",
+                        "Open applications will be closed.",
+                        "Shut down",
+                        system::power_off,
+                    )
+                },
             ));
         }
         content.append(&session_row);
@@ -1896,6 +1918,32 @@ impl Shell {
         let revealed = self.dock_pointer_near.get() || focused;
         self.dock_revealer.set_reveal_child(revealed);
     }
+}
+
+/// Asks before a destructive session action, then runs it off the GTK
+/// thread (logind calls can block).
+fn confirm_session_action(
+    window: &gtk::ApplicationWindow,
+    popover: &gtk::Popover,
+    title: &str,
+    detail: &str,
+    button: &str,
+    action: fn(),
+) {
+    let dialog = gtk::AlertDialog::builder()
+        .message(title)
+        .detail(detail)
+        .buttons(["Cancel", button])
+        .cancel_button(0)
+        .default_button(0)
+        .build();
+    let popover = popover.clone();
+    dialog.choose(Some(window), gio::Cancellable::NONE, move |response| {
+        if response == Ok(1) {
+            popover.set_visible(false);
+            worker::spawn(action, |_| {});
+        }
+    });
 }
 
 /// Keeps the revealer aligned with the dock edge so it only occupies the
