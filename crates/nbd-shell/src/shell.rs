@@ -1734,7 +1734,8 @@ fn revealer_transition(position: DockPosition) -> gtk::RevealerTransitionType {
     }
 }
 
-/// Updates the compact panel clock on minute boundaries only.
+/// Updates the compact panel clock, rescheduling to the next minute
+/// boundary after each tick so it cannot drift.
 fn start_panel_clock(label: gtk::Label) {
     fn render(label: &gtk::Label) {
         if let Ok(now) = glib::DateTime::now_local() {
@@ -1743,12 +1744,32 @@ fn start_panel_clock(label: gtk::Label) {
             }
         }
     }
-    render(&label);
-    let seconds = glib::DateTime::now_local()
-        .map(|dt| dt.second() as u32)
-        .unwrap_or(0);
-    glib::timeout_add_seconds_local(60 - seconds, move || {
+    fn schedule(label: gtk::Label) {
         render(&label);
-        glib::ControlFlow::Continue
-    });
+        let second = glib::DateTime::now_local()
+            .map(|dt| dt.second() as u32)
+            .unwrap_or(0);
+        glib::timeout_add_seconds_local_once(seconds_to_next_minute(second), move || {
+            schedule(label)
+        });
+    }
+    schedule(label);
+}
+
+/// Seconds until the next minute boundary (1..=60).
+fn seconds_to_next_minute(second: u32) -> u32 {
+    60 - (second % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_waits_until_the_next_minute() {
+        assert_eq!(seconds_to_next_minute(0), 60);
+        assert_eq!(seconds_to_next_minute(1), 59);
+        assert_eq!(seconds_to_next_minute(59), 1);
+        assert_eq!(seconds_to_next_minute(61), 59);
+    }
 }
