@@ -33,6 +33,9 @@ const NIGHT_LIGHT_PATH: &str = "/org/kde/KWin/NightLight";
 const LOGIN1: &str = "org.freedesktop.login1";
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_IFACE: &str = "org.freedesktop.login1.Manager";
+const SESSION_IFACE: &str = "org.freedesktop.login1.Session";
+/// Object path that always refers to the caller's own session.
+const SESSION_AUTO: &str = "/org/freedesktop/login1/session/auto";
 
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const CALL_TIMEOUT_MS: i32 = 1_000;
@@ -421,65 +424,89 @@ pub fn set_night_light(enabled: bool) -> Result<(), glib::Error> {
 }
 
 // ---------------------------------------------------------------------------
-// Brightness (sysfs backlight)
+// Brightness (logind, falling back to a genuinely writable sysfs file)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct Brightness {
-    path: PathBuf,
+    pub device: String,
     pub current: u32,
     pub max: u32,
+    path: PathBuf,
+    /// True when the file was opened for writing, i.e. permissions were
+    /// actually verified rather than guessed from mode bits.
+    writable: bool,
 }
 
+impl Brightness {
+    /// Fraction of the maximum as 0..=100, for the UI slider.
+    pub fn percent(&self) -> f64 {
+        if self.max == 0 {
+            return 0.0;
+        }
+        f64::from(self.current) / f64::from(self.max) * 100.0
+    }
+
+    /// Raw backlight value for a 0..=100 slider position.
+    pub fn raw_value(&self, percent: f64) -> u32 {
+        ((f64::from(self.max) * percent / 100.0).round() as u32).clamp(1, self.max)
+    }
+}
+
+/// Finds the first backlight device. Write access is probed by actually
+/// opening the file, because a root-owned 0644 file has mode bits that look
+/// writable but rejects writes from the user session.
 pub fn brightness() -> Option<Brightness> {
     let entries = fs::read_dir("/sys/class/backlight").ok()?;
     for entry in entries.flatten() {
         let dir = entry.path();
-        let brightness_path = dir.join("brightness");
-        if !is_writable(&brightness_path) {
+        let path = dir.join("brightness");
+        let Ok(current) = fs::read_to_string(&path)
+            .map_err(|_| ())
+            .and_then(|text| text.trim().parse::<u32>().map_err(|_| ()))
+        else {
             continue;
-        }
-        let current = fs::read_to_string(&brightness_path)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
+        };
         let max = fs::read_to_string(dir.join("max_brightness"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .unwrap_or(0);
         if max == 0 {
             continue;
         }
+        let writable = fs::OpenOptions::new().write(true).open(&path).is_ok();
         return Some(Brightness {
-            path: brightness_path,
+            device: entry.file_name().to_string_lossy().into_owned(),
             current,
             max,
+            path,
+            writable,
         });
     }
     None
 }
 
-fn is_writable(path: &std::path::Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = fs::metadata(path) else {
-            return false;
-        };
-        // Best-effort: the file exists and is a regular file. Actual writes
-        // may still be denied by permissions and are handled by the caller.
-        meta.is_file() && meta.mode() & 0o222 != 0
+/// Sets the backlight through logind, which applies the session's permission
+/// (polkit) instead of requiring the shell to run as root. Falls back to the
+/// sysfs file only when it is genuinely writable.
+pub fn set_brightness(brightness: &Brightness, value: u32) -> Result<(), glib::Error> {
+    let value = value.clamp(1, brightness.max);
+    let conn = system_bus().ok_or_else(no_bus)?;
+    let logind = call(
+        &conn,
+        LOGIN1,
+        SESSION_AUTO,
+        SESSION_IFACE,
+        "SetBrightness",
+        Some(&("backlight", brightness.device.as_str(), value).to_variant()),
+        None,
+    );
+    match logind {
+        Ok(_) => Ok(()),
+        Err(_err) if brightness.writable => fs::write(&brightness.path, value.to_string())
+            .map_err(|io| glib::Error::new(glib::FileError::Failed, &io.to_string())),
+        Err(err) => Err(err),
     }
-    #[cfg(not(unix))]
-    {
-        path.exists()
-    }
-}
-
-pub fn set_brightness(brightness: &Brightness, value: u32) -> Result<(), std::io::Error> {
-    fs::write(&brightness.path, value.clamp(1, brightness.max).to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -591,16 +618,25 @@ fn can(method: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Locks the caller's own session (not every session on the machine) and
+/// reports failures. Locking only works when a screen locker implements the
+/// session lock on the user's bus.
 pub fn lock_session() {
-    if let Some(conn) = system_bus() {
-        let _ = call(
-            &conn,
-            LOGIN1,
-            LOGIN1_PATH,
-            LOGIN1_IFACE,
-            "LockSessions",
-            None,
-            None,
+    let Some(conn) = system_bus() else {
+        eprintln!("NBD: cannot lock session: no system bus");
+        return;
+    };
+    if let Err(err) = call(
+        &conn,
+        LOGIN1,
+        SESSION_AUTO,
+        SESSION_IFACE,
+        "Lock",
+        None,
+        None,
+    ) {
+        eprintln!(
+            "NBD: cannot lock session: {err} (is a screen locker such as swaylock or kscreensaver running?)"
         );
     }
 }
@@ -783,5 +819,20 @@ mod tests {
             volume_icon_candidates(90, true)[0],
             "audio-volume-muted-symbolic"
         );
+    }
+
+    #[test]
+    fn brightness_maps_percent_to_raw_values() {
+        let brightness = Brightness {
+            device: "test".into(),
+            current: 500,
+            max: 1000,
+            path: PathBuf::from("/nonexistent"),
+            writable: false,
+        };
+        assert_eq!(brightness.percent(), 50.0);
+        assert_eq!(brightness.raw_value(0.0), 1);
+        assert_eq!(brightness.raw_value(50.0), 500);
+        assert_eq!(brightness.raw_value(150.0), 1000);
     }
 }

@@ -694,8 +694,7 @@ impl Shell {
                         }
                         let backend = shell.brightness_backend.borrow().clone();
                         if let Some(backend) = backend {
-                            let value =
-                                (f64::from(backend.max) * scale.value() / 100.0).round() as u32;
+                            let value = backend.raw_value(scale.value());
                             if let Err(err) = system::set_brightness(&backend, value) {
                                 eprintln!("NBD: cannot set brightness: {err}");
                             }
@@ -1006,7 +1005,7 @@ impl Shell {
 
         if let Some(scale) = &cc.brightness {
             if let Some(backend) = system::brightness() {
-                scale.set_value(f64::from(backend.current) / f64::from(backend.max) * 100.0);
+                scale.set_value(backend.percent());
                 *self.brightness_backend.borrow_mut() = Some(backend);
             }
         }

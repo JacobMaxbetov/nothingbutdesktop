@@ -136,13 +136,18 @@ hardware control itself:
 | Battery | UPower (`org.freedesktop.UPower`) |
 | Power profile | power-profiles-daemon (`net.hadess.PowerProfiles`) |
 | Night light | KWin Night Light, falling back to GNOME color settings |
-| Brightness | `/sys/class/backlight` |
-| Session actions | systemd-logind |
+| Brightness | systemd-logind `Session.SetBrightness` (sysfs fallback) |
+| Session actions | systemd-logind (`Session.Lock` for the current session) |
 | Notifications | `org.freedesktop.Notifications` (NBD is the server) |
 | Audio | PipeWire (`wpctl`) with PulseAudio (`pactl`) fallback |
 
 Every backend is optional: when a service or device is missing, the matching
 control is hidden rather than failing.
+
+The lock action asks the current logind session to lock. A screen locker
+(swaylock, kscreensaver, hyprlock, GNOME Shell's locker, ...) must be
+registered on the session to actually show a lock screen; otherwise logind
+only records the lock request and NBD reports the failure.
 
 The notification server stays inactive when another notification daemon
 already owns `org.freedesktop.Notifications` on the session bus; it never
