@@ -1,0 +1,114 @@
+//! Shell configuration from CLI flags and desktop settings.
+
+use clap::Parser;
+use gio::prelude::SettingsExt;
+use nbd_tokens::{NbdTheme, ThemeMode};
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "nbd-shell",
+    version,
+    about = "Nothing, but Desktop (NBD) — Wayland desktop shell 0.1",
+    long_about = "NBD is an independent Nothing-inspired desktop environment. It is not affiliated with Nothing Technology Limited."
+)]
+pub struct Args {
+    /// Initial color theme
+    #[arg(long, value_parser = parse_theme, default_value = "dark")]
+    pub theme: ThemeMode,
+
+    /// Disable decorative dot patterns (reduced decoration)
+    #[arg(long)]
+    pub reduced_decoration: bool,
+
+    /// Disable motion transitions
+    #[arg(long)]
+    pub reduced_motion: bool,
+
+    /// Text scaling multiplier (0.75..=2.0)
+    #[arg(long, value_name = "FACTOR")]
+    pub text_scale: Option<f32>,
+
+    /// Scale factor for the Dot Matrix clock
+    #[arg(long, value_name = "FACTOR", default_value_t = 1.0)]
+    pub dot_scale: f64,
+
+    /// Hide the Dock at startup
+    #[arg(long)]
+    pub no_dock: bool,
+
+    /// Run in a regular window instead of fullscreen (development)
+    #[arg(long)]
+    pub windowed: bool,
+}
+
+fn parse_theme(value: &str) -> Result<ThemeMode, String> {
+    ThemeMode::parse(value)
+        .ok_or_else(|| format!("expected 'dark', 'light', or 'high-contrast', got '{value}'"))
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub theme: NbdTheme,
+    pub dot_scale: f64,
+    pub show_dock: bool,
+    pub start_fullscreen: bool,
+}
+
+impl Config {
+    pub fn from_args(args: Args) -> Self {
+        let mut theme = NbdTheme::new(args.theme);
+
+        // Respect desktop-wide accessibility and appearance settings where
+        // they exist, unless overridden explicitly on the command line.
+        if let Some(settings) = desktop_interface_settings() {
+            let schema = settings.settings_schema();
+            if args.text_scale.is_none()
+                && schema
+                    .as_ref()
+                    .map(|s| s.has_key("text-scaling-factor"))
+                    .unwrap_or(false)
+            {
+                let scale = settings.double("text-scaling-factor");
+                theme.typography.text_scale = scale.clamp(0.75, 2.0) as f32;
+            }
+            if schema
+                .as_ref()
+                .map(|s| s.has_key("color-scheme"))
+                .unwrap_or(false)
+            {
+                let color_scheme = settings.string("color-scheme");
+                if args.theme == ThemeMode::Dark && color_scheme.as_str() == "prefer-light" {
+                    theme = NbdTheme::new(ThemeMode::Light);
+                }
+            }
+        }
+
+        if let Some(scale) = args.text_scale {
+            theme = theme.with_text_scale(scale);
+        }
+
+        theme = theme.with_reduced_motion(args.reduced_motion);
+        theme = theme.with_reduced_decoration(args.reduced_decoration);
+
+        for issue in theme.validate() {
+            eprintln!("NBD theme warning: {}", issue.message);
+        }
+
+        Self {
+            theme,
+            dot_scale: args.dot_scale.clamp(0.5, 2.0),
+            show_dock: !args.no_dock,
+            start_fullscreen: !args.windowed,
+        }
+    }
+}
+
+fn desktop_interface_settings() -> Option<gio::Settings> {
+    let source = gio::SettingsSchemaSource::default()?;
+    let schema = source.lookup("org.gnome.desktop.interface", true)?;
+    Some(gio::Settings::new_full(
+        &schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    ))
+}

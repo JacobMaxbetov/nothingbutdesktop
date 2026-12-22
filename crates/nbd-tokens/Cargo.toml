@@ -1,0 +1,6 @@
+[package]
+name = "nbd-tokens"
+description = "Centralized design tokens for the NBD desktop environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

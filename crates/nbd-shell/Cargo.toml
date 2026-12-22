@@ -1,0 +1,19 @@
+[package]
+name = "nbd-shell"
+description = "Nothing, but Desktop (NBD) 0.1 Wayland shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nbd-shell"
+path = "src/main.rs"
+
+[dependencies]
+nbd-tokens.workspace = true
+nbd-ui.workspace = true
+gtk.workspace = true
+glib.workspace = true
+gio.workspace = true
+clap.workspace = true
+async-channel = "2.5.0"

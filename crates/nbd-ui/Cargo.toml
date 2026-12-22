@@ -1,0 +1,14 @@
+[package]
+name = "nbd-ui"
+description = "Reusable GTK4 components for the NBD desktop shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nbd-tokens.workspace = true
+nbd-dotmatrix.workspace = true
+gtk.workspace = true
+cairo-rs.workspace = true
+glib.workspace = true
+gio.workspace = true

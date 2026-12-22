@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nbd-tokens",
+    "crates/nbd-dotmatrix",
+    "crates/nbd-ui",
+    "crates/nbd-shell",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["NBD contributors"]
+repository = "https://example.invalid/nbd"
+
+[workspace.dependencies]
+nbd-tokens = { path = "crates/nbd-tokens" }
+nbd-dotmatrix = { path = "crates/nbd-dotmatrix" }
+nbd-ui = { path = "crates/nbd-ui" }
+gtk = { package = "gtk4", version = "0.11.4", features = ["v4_10", "v4_12"] }
+cairo-rs = "0.22.0"
+glib = "0.22.8"
+gio = "0.22.8"
+clap = { version = "4.6", features = ["derive"] }

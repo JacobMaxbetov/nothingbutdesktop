@@ -1,0 +1,6 @@
+[package]
+name = "nbd-dotmatrix"
+description = "Generated 5x7 Dot Matrix glyph patterns and layout for NBD"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
