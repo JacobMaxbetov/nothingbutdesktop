@@ -179,6 +179,7 @@ hardware control itself:
 | Session actions | systemd-logind (`Session.Lock` for the current session) |
 | Notifications | `org.freedesktop.Notifications` (NBD is the server) |
 | Audio | PipeWire (`wpctl`) with PulseAudio (`pactl`) fallback |
+| Open windows (dock) | KWin D-Bus window list; process inspection as fallback |
 
 Every backend is optional: when a service or device is missing, the matching
 control is hidden rather than failing.
