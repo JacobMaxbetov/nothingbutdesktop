@@ -10,6 +10,9 @@ pub struct AppEntry {
     pub name: String,
     pub subtitle: String,
     pub icon: Option<gio::Icon>,
+    /// `StartupWMClass` from the desktop file, when present. gio does not
+    /// expose it, so it is read from the file during discovery.
+    pub startup_wm_class: Option<String>,
     pub info: gio::AppInfo,
 }
 
@@ -37,12 +40,52 @@ pub fn discover_apps() -> Vec<AppEntry> {
             subtitle: command,
             icon: info.icon(),
             name,
+            startup_wm_class: None,
             info,
         });
     }
 
+    // StartupWMClass is not exposed by gio; read it from the desktop file.
+    for app in &mut apps {
+        app.startup_wm_class = startup_wm_class(&app.id);
+    }
+
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
+}
+
+/// Looks up `StartupWMClass=` in the desktop file for an application id.
+pub fn startup_wm_class(app_id: &str) -> Option<String> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        roots.push(std::path::PathBuf::from(data_home).join("applications"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        roots.push(std::path::PathBuf::from(home).join(".local/share/applications"));
+    }
+    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+        for dir in std::env::split_paths(&data_dirs) {
+            roots.push(dir.join("applications"));
+        }
+    } else {
+        roots.push(std::path::PathBuf::from("/usr/local/share/applications"));
+        roots.push(std::path::PathBuf::from("/usr/share/applications"));
+    }
+
+    for root in roots {
+        let path = root.join(app_id);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("StartupWMClass=") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Launches an application using the desktop's existing GIO launch context.
@@ -55,10 +98,10 @@ pub fn launch(info: &gio::AppInfo) -> Result<(), glib::Error> {
 /// inspection is the portable source of truth.
 #[derive(Clone, Debug, Default)]
 pub struct ProcessSnapshot {
-    /// Basenames of `/proc/<pid>/exe` links.
-    pub executables: Vec<String>,
-    /// Full command lines joined by spaces.
-    pub command_lines: Vec<String>,
+    /// Basenames of `argv[0]` for every process.
+    pub argv0: Vec<String>,
+    /// Flatpak application ids from `flatpak run <id>`.
+    pub flatpak_apps: Vec<String>,
 }
 
 impl ProcessSnapshot {
@@ -79,55 +122,90 @@ impl ProcessSnapshot {
             if pid == own_pid {
                 continue;
             }
-            let dir = entry.path();
-            if let Ok(exe) = std::fs::read_link(dir.join("exe")) {
-                if let Some(name) = exe.file_name() {
-                    snapshot
-                        .executables
-                        .push(name.to_string_lossy().into_owned());
-                }
+            let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let argv: Vec<String> = String::from_utf8_lossy(&raw)
+                .split('\0')
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect();
+            let Some(first) = argv.first() else {
+                continue;
+            };
+            let argv0 = basename(first);
+            if !argv0.is_empty() {
+                snapshot.argv0.push(argv0);
             }
-            if let Ok(raw) = std::fs::read(dir.join("cmdline")) {
-                let line = String::from_utf8_lossy(&raw)
-                    .split('\0')
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !line.is_empty() {
-                    snapshot.command_lines.push(line);
+            if basename(first) == "flatpak" && argv.get(1).map(String::as_str) == Some("run") {
+                if let Some(app_id) = argv.get(2) {
+                    snapshot.flatpak_apps.push(app_id.clone());
                 }
             }
         }
         snapshot
     }
 
-    /// True when the application appears to have at least one process.
-    /// Matches the executable basename, or the desktop id for wrappers such
-    /// as Flatpak and Electron launchers.
-    pub fn is_running(&self, executable: &str, app_id: &str) -> bool {
-        let exe_name = std::path::Path::new(executable)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| executable.to_string());
+    /// True when the application has at least one matching process.
+    ///
+    /// Matching is exact: `argv[0]` equals the executable basename (or the
+    /// startup WM class), or the Flatpak application id equals the desktop
+    /// id stem. Substring matches are deliberately not used; a process such
+    /// as `python3 -X unicode x.py` must not make `code.desktop` look running.
+    pub fn is_running(
+        &self,
+        executable: &str,
+        app_id: &str,
+        startup_wm_class: Option<&str>,
+    ) -> bool {
+        let exe_name = basename(executable);
         let stem = app_id.trim_end_matches(".desktop");
-        let id_match =
-            !stem.is_empty() && self.command_lines.iter().any(|line| line.contains(stem));
 
-        let exe_match = !exe_name.is_empty()
+        // The flatpak launcher itself is a wrapper, not the application: only
+        // its `run <app-id>` argument identifies the app.
+        let argv0_match = !exe_name.is_empty()
             && exe_name != "flatpak"
-            && self.executables.iter().any(|exe| exe == &exe_name);
+            && self.argv0.iter().any(|arg| arg == &exe_name);
 
-        exe_match || id_match
+        // Flatpak ids may themselves end in `.desktop` (for example
+        // `org.telegram.desktop`), so compare both the full id and the stem.
+        let flatpak_match = !app_id.is_empty()
+            && self
+                .flatpak_apps
+                .iter()
+                .any(|app| app == app_id || app == stem);
+
+        let wmclass_match = startup_wm_class
+            .map(|wmclass| {
+                !wmclass.is_empty()
+                    && (self
+                        .argv0
+                        .iter()
+                        .any(|arg| arg.eq_ignore_ascii_case(wmclass))
+                        || self
+                            .flatpak_apps
+                            .iter()
+                            .any(|app| app.eq_ignore_ascii_case(wmclass)))
+            })
+            .unwrap_or(false);
+
+        argv0_match || flatpak_match || wmclass_match
     }
 }
 
+fn basename(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
 /// Returns the ids of applications that currently have running processes.
-pub fn running_ids(apps: &[AppEntry]) -> Vec<String> {
-    let snapshot = ProcessSnapshot::capture();
+pub fn running_ids(apps: &[AppEntry], snapshot: &ProcessSnapshot) -> Vec<String> {
     apps.iter()
         .filter(|app| {
             let executable = app.info.executable().to_string_lossy().into_owned();
-            snapshot.is_running(&executable, &app.id)
+            snapshot.is_running(&executable, &app.id, app.startup_wm_class.as_deref())
         })
         .map(|app| app.id.clone())
         .collect()
@@ -180,34 +258,52 @@ pub fn dock_apps(apps: &[AppEntry], max: usize) -> Vec<&AppEntry> {
 mod tests {
     use super::*;
 
-    fn snapshot(executables: &[&str], command_lines: &[&str]) -> ProcessSnapshot {
+    fn snapshot(argv0: &[&str], flatpak_apps: &[&str]) -> ProcessSnapshot {
         ProcessSnapshot {
-            executables: executables.iter().map(|s| s.to_string()).collect(),
-            command_lines: command_lines.iter().map(|s| s.to_string()).collect(),
+            argv0: argv0.iter().map(|s| s.to_string()).collect(),
+            flatpak_apps: flatpak_apps.iter().map(|s| s.to_string()).collect(),
         }
     }
 
     #[test]
-    fn detects_by_executable_basename() {
-        let snap = snapshot(&["firefox", "bash"], &["/usr/lib/firefox/firefox"]);
-        assert!(snap.is_running("/usr/lib/firefox/firefox", "firefox.desktop"));
-        assert!(!snap.is_running("/usr/bin/code", "code.desktop"));
+    fn detects_by_exact_argv0_basename() {
+        let snap = snapshot(&["firefox", "bash"], &[]);
+        assert!(snap.is_running("/usr/lib/firefox/firefox", "firefox.desktop", None));
+        assert!(!snap.is_running("/usr/bin/code", "code.desktop", None));
+        // No substring matching: "code-insiders" is not "code".
+        let snap = snapshot(&["code-insiders"], &[]);
+        assert!(!snap.is_running("/usr/bin/code", "code.desktop", None));
     }
 
     #[test]
-    fn detects_flatpak_and_electron_wrappers_by_id() {
-        let snap = snapshot(
-            &["flatpak"],
-            &["flatpak run org.telegram.desktop", "code --unity-launch"],
-        );
-        assert!(snap.is_running("/usr/bin/flatpak", "org.telegram.desktop"));
-        assert!(snap.is_running("/usr/bin/flatpak", "code.desktop"));
+    fn does_not_match_app_id_as_a_substring_of_another_command() {
+        // Reproduced bug: `python3 -X unicode x.py` made code.desktop match
+        // because "code" is a substring of "unicode".
+        let snap = snapshot(&["python3"], &[]);
+        assert!(!snap.is_running("/usr/bin/code", "code.desktop", None));
+    }
+
+    #[test]
+    fn detects_flatpak_by_exact_app_id() {
+        let snap = snapshot(&["flatpak"], &["org.telegram.desktop"]);
+        assert!(snap.is_running("/usr/bin/flatpak", "org.telegram.desktop", None));
+        assert!(!snap.is_running("/usr/bin/flatpak", "org.telegram.desktop.extra", None));
+        assert!(!snap.is_running("/usr/bin/flatpak", "org.telegram", None));
+    }
+
+    #[test]
+    fn matches_startup_wm_class_exactly() {
+        let snap = snapshot(&["electron", "SomeClass"], &[]);
+        assert!(snap.is_running("/usr/bin/wrapper", "x.desktop", Some("electron")));
+        assert!(snap.is_running("/usr/bin/wrapper", "x.desktop", Some("someclass")));
+        assert!(!snap.is_running("/usr/bin/wrapper", "x.desktop", Some("elect")));
+        assert!(!snap.is_running("/usr/bin/wrapper", "x.desktop", Some("")));
     }
 
     #[test]
     fn empty_snapshot_matches_nothing() {
         let snap = ProcessSnapshot::default();
-        assert!(!snap.is_running("/usr/bin/firefox", "firefox.desktop"));
-        assert!(!snap.is_running("", ""));
+        assert!(!snap.is_running("/usr/bin/firefox", "firefox.desktop", None));
+        assert!(!snap.is_running("", "", None));
     }
 }

@@ -1307,7 +1307,8 @@ impl Shell {
     }
 
     fn update_running_apps(self: &Rc<Self>) {
-        let ids = apps::running_ids(&self.apps.borrow());
+        let snapshot = apps::ProcessSnapshot::capture();
+        let ids = apps::running_ids(&self.apps.borrow(), &snapshot);
         let running: HashSet<String> = ids.into_iter().collect();
         if *self.running.borrow() == running {
             return;
