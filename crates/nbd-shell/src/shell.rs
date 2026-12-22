@@ -1354,9 +1354,18 @@ impl Shell {
                 eprintln!("NBD: failed to launch {}: {err}", app.name);
                 return;
             }
-            self.dock.set_running(&app.id, true);
+            // Do not claim the app is running before a process exists: a
+            // launcher that exits immediately would leave a stuck indicator.
+            // Reconcile shortly after launch (the periodic monitor covers
+            // slower starts).
             self.dock.set_active(Some(&app.id));
             self.context_label.set_text(&app.name);
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_seconds_local_once(1, move || {
+                if let Some(shell) = weak.upgrade() {
+                    shell.update_running_apps();
+                }
+            });
         }
         self.close_launcher();
     }
