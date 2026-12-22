@@ -142,7 +142,7 @@ hardware control itself:
 | Bluetooth toggle | BlueZ (`org.bluez`) |
 | Battery | UPower (`org.freedesktop.UPower`) |
 | Power profile | power-profiles-daemon (`net.hadess.PowerProfiles`) |
-| Night light | KWin Night Light, falling back to GNOME color settings |
+| Night light | GNOME color settings (KWin Night Light is read-only) |
 | Brightness | systemd-logind `Session.SetBrightness` (sysfs fallback) |
 | Session actions | systemd-logind (`Session.Lock` for the current session) |
 | Notifications | `org.freedesktop.Notifications` (NBD is the server) |

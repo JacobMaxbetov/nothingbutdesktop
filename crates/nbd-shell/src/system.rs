@@ -1,10 +1,10 @@
 //! Integration with existing Linux services (DESIGN.md §7.5).
 //!
 //! NBD does not implement hardware or system control itself: it talks to
-//! NetworkManager, BlueZ, UPower, power-profiles-daemon, logind, KWin or
-//! GNOME night light settings, sysfs backlight, and PipeWire/PulseAudio.
-//! Every backend is optional; when a service is unavailable its control is
-//! hidden instead of failing.
+//! NetworkManager, BlueZ, UPower, power-profiles-daemon, logind, GNOME color
+//! settings, sysfs backlight, and PipeWire/PulseAudio. Every backend is
+//! optional; when a service is unavailable its control is hidden instead of
+//! failing.
 
 use std::fs;
 use std::path::PathBuf;
@@ -26,9 +26,6 @@ const BLUEZ_IFACE: &str = "org.bluez.Adapter1";
 const POWER_PROFILES: &str = "net.hadess.PowerProfiles";
 const POWER_PROFILES_PATH: &str = "/net/hadess/PowerProfiles";
 
-const NIGHT_LIGHT: &str = "org.kde.KWin.NightLight";
-const NIGHT_LIGHT_PATH: &str = "/org/kde/KWin/NightLight";
-
 const LOGIN1: &str = "org.freedesktop.login1";
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_IFACE: &str = "org.freedesktop.login1.Manager";
@@ -41,10 +38,6 @@ const CALL_TIMEOUT_MS: i32 = 1_000;
 
 fn bus(kind: gio::BusType) -> Option<gio::DBusConnection> {
     gio::bus_get_sync(kind, gio::Cancellable::NONE).ok()
-}
-
-pub fn session_bus() -> Option<gio::DBusConnection> {
-    bus(gio::BusType::Session)
 }
 
 pub fn system_bus() -> Option<gio::DBusConnection> {
@@ -416,17 +409,9 @@ fn gnome_night_light_enabled(settings: &gio::Settings) -> Option<bool> {
 }
 
 pub fn night_light_state() -> NightLightState {
-    if let Some(conn) = session_bus() {
-        if has_owner(&conn, NIGHT_LIGHT) {
-            let enabled = get_prop(&conn, NIGHT_LIGHT, NIGHT_LIGHT_PATH, NIGHT_LIGHT, "enabled")
-                .and_then(|v| v.get::<bool>())
-                .unwrap_or(false);
-            return NightLightState {
-                available: true,
-                enabled,
-            };
-        }
-    }
+    // KWin's Night Light `enabled` property is read-only (verified on
+    // KWin 6: setting it fails with "Property ... is read-only"), so it is
+    // not offered as a control. Only writable backends count as available.
     if let Some(settings) = gnome_night_light() {
         if let Some(enabled) = gnome_night_light_enabled(&settings) {
             return NightLightState {
@@ -439,21 +424,6 @@ pub fn night_light_state() -> NightLightState {
 }
 
 pub fn set_night_light(enabled: bool) -> Result<(), glib::Error> {
-    if let Some(conn) = session_bus() {
-        if has_owner(&conn, NIGHT_LIGHT)
-            && set_prop(
-                &conn,
-                NIGHT_LIGHT,
-                NIGHT_LIGHT_PATH,
-                NIGHT_LIGHT,
-                "enabled",
-                &enabled.to_variant(),
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
-    }
     if let Some(settings) = gnome_night_light() {
         let has_key = settings
             .settings_schema()
