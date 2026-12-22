@@ -21,7 +21,6 @@ const UPOWER: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 const UPOWER_IFACE: &str = "org.freedesktop.UPower.Device";
 
-const BLUEZ_ADAPTER: &str = "/org/bluez/hci0";
 const BLUEZ_IFACE: &str = "org.bluez.Adapter1";
 
 const POWER_PROFILES: &str = "net.hadess.PowerProfiles";
@@ -248,6 +247,50 @@ pub fn set_wifi(enabled: bool) -> Result<(), glib::Error> {
 pub struct BluetoothState {
     pub available: bool,
     pub powered: bool,
+    /// Object path of the first adapter, e.g. `/org/bluez/hci0`.
+    pub path: Option<String>,
+}
+
+type ManagedObjects = std::collections::HashMap<
+    glib::variant::ObjectPath,
+    std::collections::HashMap<String, std::collections::HashMap<String, glib::Variant>>,
+>;
+
+/// Lists BlueZ adapters as `(object path, powered)`, sorted by path. Reads
+/// ObjectManager instead of assuming `hci0`.
+fn bluez_adapters(conn: &gio::DBusConnection) -> Vec<(String, bool)> {
+    let reply = call(
+        conn,
+        "org.bluez",
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "GetManagedObjects",
+        None,
+        Some(glib::VariantTy::new("(a{oa{sa{sv}}})").expect("static signature")),
+    );
+    match reply {
+        Ok(reply) => parse_bluez_adapters(&reply),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_bluez_adapters(reply: &glib::Variant) -> Vec<(String, bool)> {
+    let Some((objects,)) = reply.get::<(ManagedObjects,)>() else {
+        return Vec::new();
+    };
+    let mut adapters: Vec<(String, bool)> = objects
+        .iter()
+        .filter_map(|(path, interfaces)| {
+            let adapter = interfaces.get("org.bluez.Adapter1")?;
+            let powered = adapter
+                .get("Powered")
+                .and_then(|value| value.get::<bool>())
+                .unwrap_or(false);
+            Some((path.to_string(), powered))
+        })
+        .collect();
+    adapters.sort_by(|a, b| a.0.cmp(&b.0));
+    adapters
 }
 
 pub fn bluetooth_state() -> BluetoothState {
@@ -257,21 +300,26 @@ pub fn bluetooth_state() -> BluetoothState {
     if !has_owner(&conn, "org.bluez") {
         return BluetoothState::default();
     }
-    let powered = get_prop(&conn, "org.bluez", BLUEZ_ADAPTER, BLUEZ_IFACE, "Powered")
-        .and_then(|v| v.get::<bool>())
-        .unwrap_or(false);
-    BluetoothState {
-        available: true,
-        powered,
+    match bluez_adapters(&conn).into_iter().next() {
+        Some((path, powered)) => BluetoothState {
+            available: true,
+            powered,
+            path: Some(path),
+        },
+        None => BluetoothState::default(),
     }
 }
 
 pub fn set_bluetooth(powered: bool) -> Result<(), glib::Error> {
+    let state = bluetooth_state();
+    let path = state.path.ok_or_else(|| {
+        glib::Error::new(glib::FileError::Failed, "no Bluetooth adapter available")
+    })?;
     let conn = system_bus().ok_or_else(no_bus)?;
     set_prop(
         &conn,
         "org.bluez",
-        BLUEZ_ADAPTER,
+        &path,
         BLUEZ_IFACE,
         "Powered",
         &powered.to_variant(),
@@ -859,5 +907,40 @@ mod tests {
         assert_eq!(brightness.raw_value(0.0), 1);
         assert_eq!(brightness.raw_value(50.0), 500);
         assert_eq!(brightness.raw_value(150.0), 1000);
+    }
+
+    #[test]
+    fn parses_bluez_adapters_from_object_manager() {
+        let adapter = |powered: bool| {
+            let mut iface = std::collections::HashMap::new();
+            iface.insert("Powered".to_string(), powered.to_variant());
+            let mut interfaces = std::collections::HashMap::new();
+            interfaces.insert("org.bluez.Adapter1".to_string(), iface);
+            interfaces
+        };
+        let mut objects: ManagedObjects = std::collections::HashMap::new();
+        objects.insert(
+            glib::variant::ObjectPath::try_from("/org/bluez/hci1").unwrap(),
+            adapter(true),
+        );
+        objects.insert(
+            glib::variant::ObjectPath::try_from("/org/bluez/hci0").unwrap(),
+            adapter(false),
+        );
+        // An object without an adapter interface is ignored.
+        objects.insert(
+            glib::variant::ObjectPath::try_from("/org/bluez/agent").unwrap(),
+            std::collections::HashMap::new(),
+        );
+
+        let parsed = parse_bluez_adapters(&(objects,).to_variant());
+        assert_eq!(
+            parsed,
+            vec![
+                ("/org/bluez/hci0".to_string(), false),
+                ("/org/bluez/hci1".to_string(), true),
+            ]
+        );
+        assert!(parse_bluez_adapters(&42u32.to_variant()).is_empty());
     }
 }

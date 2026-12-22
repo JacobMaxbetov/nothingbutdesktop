@@ -980,6 +980,7 @@ impl Shell {
         }
 
         let network = state.network;
+        cc.wifi.widget().set_visible(network.available);
         cc.wifi.set_active(network.wifi_enabled);
         cc.wifi.set_state(&if !network.available {
             "Unavailable".to_string()
@@ -994,6 +995,7 @@ impl Shell {
         });
 
         let bluetooth = state.bluetooth;
+        cc.bluetooth.widget().set_visible(bluetooth.available);
         cc.bluetooth.set_active(bluetooth.powered);
         cc.bluetooth.set_state(if !bluetooth.available {
             "Unavailable"
@@ -1004,6 +1006,7 @@ impl Shell {
         });
 
         let night_light = state.night_light;
+        cc.night_light.widget().set_visible(night_light.available);
         cc.night_light.set_active(night_light.enabled);
         cc.night_light.set_state(if !night_light.available {
             "Unavailable"
@@ -1014,6 +1017,7 @@ impl Shell {
         });
 
         let power = state.power;
+        cc.power.widget().set_visible(power.available);
         cc.power.set_active(power.active == "performance");
         cc.power.set_state(if !power.available {
             "Unavailable"
