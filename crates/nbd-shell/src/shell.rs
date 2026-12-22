@@ -105,6 +105,8 @@ pub struct Shell {
     brightness_backend: RefCell<Option<Brightness>>,
     pinned: RefCell<Vec<String>>,
     running: RefCell<HashSet<String>>,
+    /// App id -> compositor window id, used to focus instead of relaunching.
+    window_ids: RefCell<HashMap<String, String>>,
     running_scan_in_flight: Cell<bool>,
     apps_reload_timer: RefCell<Option<glib::SourceId>>,
     file_generation: Cell<u64>,
@@ -1015,6 +1017,7 @@ impl Shell {
                 dock_pointer_near: Cell::new(false),
                 pinned: RefCell::new(Vec::new()),
                 running: RefCell::new(HashSet::new()),
+                window_ids: RefCell::new(HashMap::new()),
                 running_scan_in_flight: Cell::new(false),
                 apps_reload_timer: RefCell::new(None),
                 file_generation: Cell::new(0),
@@ -1714,22 +1717,35 @@ impl Shell {
         worker::spawn(
             move || match windows::list_windows() {
                 // Prefer real windows: background processes have none.
-                Some(open) => windows::running_ids(&probes, &open),
+                Some(open) => windows::running_apps(&probes, &open),
                 None => {
                     let snapshot = apps::ProcessSnapshot::capture();
                     apps::running_ids(&probes, &snapshot)
+                        .into_iter()
+                        .map(|id| (id, String::new()))
+                        .collect()
                 }
             },
-            move |ids| {
+            move |running| {
                 if let Some(shell) = weak.upgrade() {
                     shell.running_scan_in_flight.set(false);
-                    shell.apply_running_ids(ids);
+                    shell.apply_running(running);
                 }
             },
         );
     }
 
-    fn apply_running_ids(self: &Rc<Self>, ids: Vec<String>) {
+    fn apply_running(self: &Rc<Self>, entries: Vec<(String, String)>) {
+        let mut window_ids = HashMap::new();
+        let mut ids = Vec::with_capacity(entries.len());
+        for (id, window_id) in entries {
+            if !window_id.is_empty() {
+                window_ids.insert(id.clone(), window_id);
+            }
+            ids.push(id);
+        }
+        *self.window_ids.borrow_mut() = window_ids;
+
         let running: HashSet<String> = ids.into_iter().collect();
         if *self.running.borrow() == running {
             return;
@@ -1769,26 +1785,60 @@ impl Shell {
             self.close_launcher();
             return;
         }
-        let app = self.apps.borrow().iter().find(|a| a.id == id).cloned();
-        if let Some(app) = app {
-            if let Err(err) = apps::launch(&app.info) {
-                eprintln!("NBD: failed to launch {}: {err}", app.name);
-                return;
-            }
-            // Do not claim the app is running before a process exists: a
-            // launcher that exits immediately would leave a stuck indicator.
-            // Reconcile shortly after launch (the periodic monitor covers
-            // slower starts).
-            self.dock.set_active(Some(&app.id));
-            self.context_label.set_text(&app.name);
+        let Some(app) = self.app_by_id(id) else {
+            self.close_launcher();
+            return;
+        };
+
+        // An app that already has a window is focused, not started again:
+        // clicking an unfocused dock item must not open a new window.
+        if let Some(window_id) = self.window_ids.borrow().get(&app.id).cloned() {
             let weak = Rc::downgrade(self);
-            glib::timeout_add_seconds_local_once(1, move || {
-                if let Some(shell) = weak.upgrade() {
-                    shell.update_running_apps();
-                }
-            });
+            let app_id = app.id.clone();
+            worker::spawn(
+                move || windows::activate(&window_id),
+                move |result| {
+                    if let Err(err) = result {
+                        // The window may have closed since the last scan.
+                        eprintln!("NBD: cannot focus window: {err}");
+                        if let Some(shell) = weak.upgrade() {
+                            shell.start_app(&app_id);
+                        }
+                    }
+                },
+            );
+            self.mark_active(&app);
+            self.close_launcher();
+            return;
         }
+
+        self.start_app(&app.id);
         self.close_launcher();
+    }
+
+    /// Starts a new instance and reconciles running state shortly after.
+    fn start_app(self: &Rc<Self>, id: &str) {
+        let Some(app) = self.app_by_id(id) else {
+            return;
+        };
+        if let Err(err) = apps::launch(&app.info) {
+            eprintln!("NBD: failed to launch {}: {err}", app.name);
+            return;
+        }
+        // Do not claim the app is running before a process exists: a
+        // launcher that exits immediately would leave a stuck indicator.
+        self.mark_active(&app);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local_once(1, move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.update_running_apps();
+            }
+        });
+    }
+
+    fn mark_active(&self, app: &AppEntry) {
+        self.dock.set_active(Some(&app.id));
+        self.context_label.set_text(&app.name);
     }
 
     fn toggle_launcher(self: &Rc<Self>) {

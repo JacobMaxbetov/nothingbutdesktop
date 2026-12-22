@@ -21,6 +21,8 @@ const CALL_TIMEOUT_MS: i32 = 1_000;
 /// One application window as reported by the compositor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowInfo {
+    /// Compositor window id (KWin UUID), used to focus the window.
+    pub uuid: String,
     /// Desktop file name, usually without the `.desktop` suffix
     /// (for example `org.kde.konsole`).
     pub desktop_file: String,
@@ -73,7 +75,28 @@ fn window_info(connection: &gio::DBusConnection, uuid: &str) -> Option<WindowInf
         )
         .ok()?;
     let (properties,) = reply.get::<(HashMap<String, glib::Variant>,)>()?;
-    Some(parse_window_info(&properties))
+    let mut info = parse_window_info(&properties);
+    info.uuid = uuid.to_string();
+    Some(info)
+}
+
+/// Asks the compositor to focus an existing window. Returns an error when
+/// KWin rejects the request (for example because the window just closed).
+pub fn activate(uuid: &str) -> Result<(), glib::Error> {
+    let connection = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    connection
+        .call_sync(
+            Some(KWIN),
+            WINDOWS_RUNNER,
+            RUNNER_IFACE,
+            "Run",
+            Some(&(format!("0_{{{uuid}}}"), "").to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            CALL_TIMEOUT_MS,
+            gio::Cancellable::NONE,
+        )
+        .map(|_| ())
 }
 
 /// Extracts unique window UUIDs from the Windows runner's `Match` reply.
@@ -115,6 +138,7 @@ pub fn parse_window_info(properties: &HashMap<String, glib::Variant>) -> WindowI
             .unwrap_or_default()
     };
     WindowInfo {
+        uuid: String::new(),
         desktop_file: string("desktopFile"),
         resource_class: string("resourceClass"),
         skip_taskbar: properties
@@ -157,12 +181,17 @@ pub fn app_has_window(app: &AppProbe, window: &WindowInfo) -> bool {
     id_match || wm_class_match
 }
 
-/// Ids of applications with at least one open window. Each application is
-/// reported once, so the dock cannot show duplicate entries.
-pub fn running_ids(apps: &[AppProbe], windows: &[WindowInfo]) -> Vec<String> {
+/// Applications with at least one open window, paired with a window id
+/// that can be focused. Each application is reported once, so the dock
+/// cannot show duplicate entries.
+pub fn running_apps(apps: &[AppProbe], windows: &[WindowInfo]) -> Vec<(String, String)> {
     apps.iter()
-        .filter(|app| windows.iter().any(|window| app_has_window(app, window)))
-        .map(|app| app.id.clone())
+        .filter_map(|app| {
+            windows
+                .iter()
+                .find(|window| app_has_window(app, window))
+                .map(|window| (app.id.clone(), window.uuid.clone()))
+        })
         .collect()
 }
 
@@ -180,6 +209,7 @@ mod tests {
 
     fn window(desktop: &str, class: &str, skip_taskbar: bool) -> WindowInfo {
         WindowInfo {
+            uuid: format!("uuid-{desktop}"),
             desktop_file: desktop.to_string(),
             resource_class: class.to_string(),
             skip_taskbar,
@@ -266,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn running_ids_lists_each_app_once() {
+    fn running_apps_lists_each_app_once_with_a_window_id() {
         let apps = vec![
             probe("konsole.desktop", None),
             probe("dolphin.desktop", None),
@@ -278,8 +308,11 @@ mod tests {
             window("dolphin", "dolphin", false),
         ];
         assert_eq!(
-            running_ids(&apps, &windows),
-            vec!["konsole.desktop", "dolphin.desktop"]
+            running_apps(&apps, &windows),
+            vec![
+                ("konsole.desktop".to_string(), "uuid-konsole".to_string()),
+                ("dolphin.desktop".to_string(), "uuid-dolphin".to_string()),
+            ]
         );
     }
 }
