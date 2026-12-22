@@ -12,9 +12,9 @@ use nbd_tokens::{NbdTheme, ThemeMode};
     long_about = "NBD is an independent Nothing-inspired desktop environment. It is not affiliated with Nothing Technology Limited."
 )]
 pub struct Args {
-    /// Initial color theme
-    #[arg(long, value_parser = parse_theme, default_value = "dark")]
-    pub theme: ThemeMode,
+    /// Initial color theme (defaults to dark, or the desktop color scheme)
+    #[arg(long, value_parser = parse_theme)]
+    pub theme: Option<ThemeMode>,
 
     /// Disable decorative dot patterns (reduced decoration)
     #[arg(long)]
@@ -56,7 +56,8 @@ pub struct Config {
 
 impl Config {
     pub fn from_args(args: Args) -> Self {
-        let mut theme = NbdTheme::new(args.theme);
+        let requested_theme = args.theme;
+        let mut theme = NbdTheme::new(requested_theme.unwrap_or(ThemeMode::Dark));
 
         // Respect desktop-wide accessibility and appearance settings where
         // they exist, unless overridden explicitly on the command line.
@@ -71,15 +72,14 @@ impl Config {
                 let scale = settings.double("text-scaling-factor");
                 theme.typography.text_scale = scale.clamp(0.75, 2.0) as f32;
             }
-            if schema
-                .as_ref()
-                .map(|s| s.has_key("color-scheme"))
-                .unwrap_or(false)
+            if requested_theme.is_none()
+                && schema
+                    .as_ref()
+                    .map(|s| s.has_key("color-scheme"))
+                    .unwrap_or(false)
             {
-                let color_scheme = settings.string("color-scheme");
-                if args.theme == ThemeMode::Dark && color_scheme.as_str() == "prefer-light" {
-                    theme = NbdTheme::new(ThemeMode::Light);
-                }
+                let prefers_light = settings.string("color-scheme").as_str() == "prefer-light";
+                theme = NbdTheme::new(resolve_initial_mode(requested_theme, prefers_light));
             }
         }
 
@@ -111,4 +111,37 @@ fn desktop_interface_settings() -> Option<gio::Settings> {
         None::<&gio::SettingsBackend>,
         None,
     ))
+}
+
+/// Chooses the starting theme. An explicit CLI choice always wins; the
+/// desktop color scheme only applies when the user did not ask for one.
+fn resolve_initial_mode(requested: Option<ThemeMode>, desktop_prefers_light: bool) -> ThemeMode {
+    match requested {
+        Some(mode) => mode,
+        None if desktop_prefers_light => ThemeMode::Light,
+        None => ThemeMode::Dark,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_theme_beats_desktop_preference() {
+        assert_eq!(
+            resolve_initial_mode(Some(ThemeMode::Dark), true),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_initial_mode(Some(ThemeMode::HighContrast), true),
+            ThemeMode::HighContrast
+        );
+    }
+
+    #[test]
+    fn desktop_preference_applies_without_a_flag() {
+        assert_eq!(resolve_initial_mode(None, true), ThemeMode::Light);
+        assert_eq!(resolve_initial_mode(None, false), ThemeMode::Dark);
+    }
 }
