@@ -83,6 +83,7 @@ pub struct Launcher {
     on_query: RefCell<Option<QueryCallback>>,
     on_pin_toggle: RefCell<Option<PinToggleCallback>>,
     self_weak: RefCell<Weak<Launcher>>,
+    last_query: RefCell<String>,
     theme: Rc<ThemeContext>,
 }
 
@@ -108,6 +109,9 @@ impl Launcher {
 
         let entry = gtk::SearchEntry::new();
         entry.add_css_class("nbd-launcher-entry");
+        // GtkSearchEntry delays search-changed by 150 ms by default, which
+        // lets Enter fire against results for the previous query.
+        entry.set_search_delay(0);
         entry.set_placeholder_text(Some("Search apps and files"));
         entry.update_property(&[gtk::accessible::Property::Label("Search apps and files")]);
         widget.append(&entry);
@@ -164,6 +168,7 @@ impl Launcher {
             on_query: RefCell::new(None),
             on_pin_toggle: RefCell::new(None),
             self_weak: RefCell::new(Weak::new()),
+            last_query: RefCell::new(String::new()),
             theme: theme.clone(),
         });
         *launcher.self_weak.borrow_mut() = Rc::downgrade(&launcher);
@@ -219,12 +224,21 @@ impl Launcher {
                         };
                         if let Some(row) = l.list.row_at_index(next) {
                             l.list.select_row(Some(&row));
-                            row.grab_focus();
+                            // Keep the caret in the search entry: navigating
+                            // results must not interrupt typing.
+                            if !l.focus_in(&l.entry) {
+                                row.grab_focus();
+                            }
                         }
                     }
                     glib::Propagation::Stop
                 }
                 gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                    // A focused favorite activates itself; do not hijack
+                    // Enter to launch the selected search result.
+                    if l.focus_in(&l.favorites_box) {
+                        return glib::Propagation::Proceed;
+                    }
                     if let Some(row) = l.list.selected_row() {
                         l.activate_row(row.index() as usize);
                     }
@@ -359,10 +373,42 @@ impl Launcher {
         }
     }
 
+    fn focus_in(&self, target: &impl IsA<gtk::Widget>) -> bool {
+        let target = target.upcast_ref::<gtk::Widget>();
+        let Some(root) = self.widget.root() else {
+            return false;
+        };
+        let Some(mut focus) = root.focus() else {
+            return false;
+        };
+        loop {
+            if focus == *target {
+                return true;
+            }
+            match focus.parent() {
+                Some(parent) => focus = parent,
+                None => return false,
+            }
+        }
+    }
+
     fn refresh_results(&self) {
         let query = self.entry.text().to_string();
         let searching = !query.trim().is_empty();
         self.favorites_section.set_visible(!searching);
+
+        // Preserve the selected result when only late file results arrive;
+        // a new query starts from the top again.
+        let query_changed = *self.last_query.borrow() != query;
+        *self.last_query.borrow_mut() = query.clone();
+        let selected_id = if query_changed {
+            None
+        } else {
+            self.list
+                .selected_row()
+                .and_then(|row| usize::try_from(row.index()).ok())
+                .and_then(|index| self.visible.borrow().get(index).map(|item| item.id.clone()))
+        };
 
         let mut scored: Vec<(i32, usize, LauncherItem)> = self
             .items
@@ -422,8 +468,13 @@ impl Launcher {
 
         self.empty.set_visible(results.is_empty());
         *self.visible.borrow_mut() = results;
-        if let Some(first) = self.list.row_at_index(0) {
-            self.list.select_row(Some(&first));
+        let index = selected_id
+            .and_then(|id| self.visible.borrow().iter().position(|item| item.id == id))
+            .or_else(|| (!self.visible.borrow().is_empty()).then_some(0));
+        if let Some(index) = index {
+            if let Some(row) = self.list.row_at_index(index as i32) {
+                self.list.select_row(Some(&row));
+            }
         }
     }
 }

@@ -1359,10 +1359,13 @@ impl Shell {
     fn search_files(self: &Rc<Self>, query: &str) {
         let generation = self.file_generation.get() + 1;
         self.file_generation.set(generation);
-        let query_owned = query.to_string();
 
+        // Drop results for the previous query immediately: they must not be
+        // launched by an Enter that arrives before the new search completes.
+        self.launcher.set_files(Vec::new());
+
+        let query_owned = query.to_string();
         if query_owned.trim().chars().count() < 2 {
-            self.launcher.set_files(Vec::new());
             return;
         }
 
