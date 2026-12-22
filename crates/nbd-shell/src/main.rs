@@ -29,7 +29,18 @@ fn main() -> glib::ExitCode {
         app.activate();
         glib::ExitCode::SUCCESS
     });
+
+    // GApplication keeps running for the lifetime of the process, so this cell
+    // is the strong handle to the single shell window.
+    let shell: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<shell::Shell>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+
+    let shell_for_activate = shell.clone();
     app.connect_activate(move |app| {
+        if let Some(existing) = shell_for_activate.borrow().as_ref() {
+            existing.present();
+            return;
+        }
         let mut config = config.clone();
         // GTK settings are only available once the application has initialized.
         if let Some(settings) = gtk::Settings::default() {
@@ -37,12 +48,9 @@ fn main() -> glib::ExitCode {
                 config.theme = config.theme.with_reduced_motion(true);
             }
         }
-        let shell = shell::Shell::new(app, config);
-        // Widget callbacks hold weak references to the shell, so the strong
-        // handle must live as long as the application itself.
-        app.connect_shutdown(move |_| {
-            let _keep_alive = &shell;
-        });
+        let created = shell::Shell::new(app, config);
+        created.present();
+        *shell_for_activate.borrow_mut() = Some(created);
     });
 
     app.run()

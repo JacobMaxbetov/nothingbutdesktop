@@ -885,8 +885,13 @@ impl Shell {
         shell.watch_panel_state();
         shell.sync_checks();
         shell.update_dock_reveal();
-        shell.window.present();
         shell
+    }
+
+    /// Brings the (single) shell window to the front, e.g. when the
+    /// application is launched again while already running.
+    pub fn present(&self) {
+        self.window.present();
     }
 
     /// Keeps the panel network and battery indicators event-driven: values
