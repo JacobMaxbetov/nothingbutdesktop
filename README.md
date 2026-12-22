@@ -1,5 +1,7 @@
 # Nothing, but Desktop (NBD)
 
+[![CI](https://github.com/JacobMaxbetov/nothingbutdesktop/actions/workflows/ci.yml/badge.svg)](https://github.com/JacobMaxbetov/nothingbutdesktop/actions/workflows/ci.yml)
+
 An independent, Nothing-inspired Linux Wayland desktop environment. NBD is a
 personal/open-source project and is **not** affiliated with or endorsed by
 Nothing Technology Limited.
