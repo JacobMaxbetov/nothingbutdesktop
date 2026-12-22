@@ -98,6 +98,7 @@ pub struct Shell {
     pinned: RefCell<Vec<String>>,
     running: RefCell<HashSet<String>>,
     running_scan_in_flight: Cell<bool>,
+    apps_reload_timer: RefCell<Option<glib::SourceId>>,
     file_generation: Cell<u64>,
     file_cancel: file_search::CancelToken,
     cc_generation: Cell<u64>,
@@ -817,6 +818,7 @@ impl Shell {
                 pinned: RefCell::new(Vec::new()),
                 running: RefCell::new(HashSet::new()),
                 running_scan_in_flight: Cell::new(false),
+                apps_reload_timer: RefCell::new(None),
                 file_generation: Cell::new(0),
                 file_cancel: file_search::CancelToken::default(),
                 cc_generation: Cell::new(0),
@@ -903,6 +905,7 @@ impl Shell {
         });
 
         shell.load_apps(config.show_dock);
+        shell.watch_app_list();
         shell.start_running_monitor();
         start_panel_clock(panel_clock);
         shell.watch_panel_state();
@@ -1217,6 +1220,28 @@ impl Shell {
 
         self.sync_favorites();
         self.rebuild_dock();
+    }
+
+    /// Reloads applications when the desktop database changes (install or
+    /// removal), coalescing bursts into one reload.
+    fn watch_app_list(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        gio::AppInfoMonitor::get().connect_changed(move |_| {
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if let Some(id) = shell.apps_reload_timer.borrow_mut().take() {
+                id.remove();
+            }
+            let weak = Rc::downgrade(&shell);
+            let id = glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                if let Some(shell) = weak.upgrade() {
+                    *shell.apps_reload_timer.borrow_mut() = None;
+                    shell.load_apps(true);
+                }
+            });
+            *shell.apps_reload_timer.borrow_mut() = Some(id);
+        });
     }
 
     fn app_by_id(&self, id: &str) -> Option<AppEntry> {
