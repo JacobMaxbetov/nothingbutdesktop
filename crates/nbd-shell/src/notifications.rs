@@ -145,14 +145,27 @@ pub struct NotificationModel {
 
 impl NotificationModel {
     /// Adds a notification, replacing an existing one when `replaces_id`
-    /// matches. Returns the assigned id.
+    /// matches a known notification. Returns the assigned id.
+    ///
+    /// `replaces_id` is only a hint: an unknown id starts a new notification
+    /// with a freshly generated id. Generated ids are never 0 and never
+    /// collide with an id still present in history (clients may hold on to
+    /// ids of notifications that already expired).
     pub fn push(&self, request: NotifyRequest) -> u32 {
-        let id = if request.replaces_id != 0 {
+        let mut history = self.history.borrow_mut();
+        let replaces_known =
+            request.replaces_id != 0 && history.iter().any(|n| n.id == request.replaces_id);
+        let id = if replaces_known {
             request.replaces_id
         } else {
-            let next = self.next_id.get() + 1;
-            self.next_id.set(next);
-            next
+            loop {
+                let next = self.next_id.get().wrapping_add(1);
+                let next = if next == 0 { 1 } else { next };
+                self.next_id.set(next);
+                if !history.iter().any(|n| n.id == next) {
+                    break next;
+                }
+            }
         };
 
         let icon = if request.app_icon.is_empty() {
@@ -172,7 +185,6 @@ impl NotificationModel {
             expire_timeout: request.expire_timeout,
         };
 
-        let mut history = self.history.borrow_mut();
         if let Some(slot) = history.iter_mut().find(|n| n.id == id) {
             *slot = notification;
         } else {
@@ -191,6 +203,11 @@ impl NotificationModel {
         let mut history = self.history.borrow_mut();
         let index = history.iter().position(|n| n.id == id)?;
         Some(history.remove(index))
+    }
+
+    /// True when the id is still part of history.
+    pub fn contains(&self, id: u32) -> bool {
+        self.history.borrow().iter().any(|n| n.id == id)
     }
 
     #[allow(dead_code)] // exercised by tests and kept for UI "clear all"
@@ -349,11 +366,29 @@ impl NotificationServer {
         }
     }
 
-    /// Removes a notification and emits `NotificationClosed`.
+    /// Removes a notification from history and emits `NotificationClosed`.
+    /// Used for explicit closes (dismiss, action, `CloseNotification`).
     pub fn close(&self, id: u32, reason: u32) {
         if self.model.remove(id).is_none() {
             return;
         }
+        self.emit_closed(id, reason);
+        if let Some(callback) = self.on_changed.borrow().as_ref() {
+            callback();
+        }
+    }
+
+    /// Expires a toast: emits `NotificationClosed` as required by the spec,
+    /// but keeps the notification in history so the notification center does
+    /// not empty a few seconds after a message arrives.
+    pub fn expire(&self, id: u32) {
+        if !self.model.contains(id) {
+            return;
+        }
+        self.emit_closed(id, REASON_EXPIRED);
+    }
+
+    fn emit_closed(&self, id: u32, reason: u32) {
         let _ = self.connection.emit_signal(
             None,
             OBJECT_PATH,
@@ -363,9 +398,6 @@ impl NotificationServer {
         );
         if let Some(callback) = self.on_closed.borrow().as_ref() {
             callback(id, reason);
-        }
-        if let Some(callback) = self.on_changed.borrow().as_ref() {
-            callback();
         }
     }
 
@@ -464,6 +496,41 @@ mod tests {
         model.push(request("two", 0));
         model.clear();
         assert!(model.is_empty());
+    }
+
+    #[test]
+    fn unknown_replaces_id_never_collides_with_new_ids() {
+        let model = NotificationModel::default();
+        // A client replaces an id the server has never seen.
+        let first = model.push(request("stale replacement", 1));
+        assert_ne!(first, 0);
+        let second = model.push(request("brand new", 0));
+        assert_ne!(second, first);
+        assert_eq!(model.len(), 2);
+        // Zero is never handed out.
+        assert!(model.all().iter().all(|n| n.id != 0));
+    }
+
+    #[test]
+    fn generated_ids_skip_ids_kept_in_history() {
+        let model = NotificationModel::default();
+        let a = model.push(request("a", 0));
+        let b = model.push(request("b", 0));
+        assert_eq!((a, b), (1, 2));
+        // Replacing a known id keeps it; the next new id moves past it.
+        assert_eq!(model.push(request("a2", a)), a);
+        assert_eq!(model.push(request("c", 0)), 3);
+    }
+
+    #[test]
+    fn contains_reports_history_without_removing() {
+        let model = NotificationModel::default();
+        let id = model.push(request("kept", 0));
+        assert!(model.contains(id));
+        // Expiring a toast keeps history; only an explicit close removes it.
+        assert!(model.contains(id));
+        assert!(model.remove(id).is_some());
+        assert!(!model.contains(id));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! NBD 0.1 Wayland shell composition.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -60,6 +60,15 @@ struct DockControls {
     updating: Cell<bool>,
 }
 
+/// A visible toast and its pending expiry timer.
+struct Toast {
+    widget: gtk::Box,
+    timer: Option<glib::SourceId>,
+}
+
+/// Maximum number of toasts stacked at once. Older ones expire first.
+const MAX_TOASTS: usize = 4;
+
 pub struct Shell {
     window: gtk::ApplicationWindow,
     theme: Rc<ThemeContext>,
@@ -92,7 +101,8 @@ pub struct Shell {
     notification_list: gtk::Box,
     notification_empty: gtk::Label,
     toasts: gtk::Box,
-    toast_cards: RefCell<HashMap<u32, gtk::Box>>,
+    toast_cards: RefCell<HashMap<u32, Toast>>,
+    toast_order: RefCell<VecDeque<u32>>,
     dnd: gtk::CheckButton,
     /// D-Bus proxies whose signals feed the panel; kept alive here.
     watchers: RefCell<Vec<gio::DBusProxy>>,
@@ -834,6 +844,7 @@ impl Shell {
                 notification_empty,
                 toasts,
                 toast_cards: RefCell::new(HashMap::new()),
+                toast_order: RefCell::new(VecDeque::new()),
                 dnd,
                 watchers: RefCell::new(Vec::new()),
             }
@@ -1435,15 +1446,20 @@ impl Shell {
         self.theme.set_mode(mode);
     }
 
-    /// Shows a transient toast for a new notification, unless Do Not
-    /// Disturb is enabled. Critical notifications never expire on their own.
+    /// Shows a transient toast for a new notification. Critical notifications
+    /// bypass Do Not Disturb and never expire on their own; ordinary toasts
+    /// respect DND. Replacing an existing notification updates its toast
+    /// instead of stacking a duplicate, and only the newest few are visible.
     fn show_toast(self: &Rc<Self>, notification: &notifications::Notification) {
         let Some(server) = &self.notifications else {
             return;
         };
-        if server.dnd() {
+        if server.dnd() && !notification.is_critical() {
             return;
         }
+
+        // A replacement must not leave the previous card (or its timer) behind.
+        self.remove_toast(notification.id);
 
         let tokens = self.theme.get();
         let card = NotificationCard::new(
@@ -1462,33 +1478,68 @@ impl Shell {
             card.add_action(label, move || server.invoke_action(id, &key));
         }
 
+        let server_for_cap = server.clone();
         let server = server.clone();
         let id = notification.id;
-        card.set_on_close(move || server.close(id, notifications::REASON_DISMISSED));
+        // Dismissing a toast hides it but keeps it in the notification center.
+        card.set_on_close(move || server.expire(id));
 
-        self.toasts.prepend(card.widget());
-        self.toast_cards
-            .borrow_mut()
-            .insert(id, card.widget().clone());
+        let widget = card.widget().clone();
+        self.toasts.prepend(&widget);
+        self.toast_order.borrow_mut().push_front(id);
+        self.toast_cards.borrow_mut().insert(
+            id,
+            Toast {
+                widget,
+                timer: None,
+            },
+        );
+
+        // Cap visible toasts; the oldest ones expire first.
+        let overflow: Vec<u32> = {
+            let mut order = self.toast_order.borrow_mut();
+            let mut overflow = Vec::new();
+            while order.len() > MAX_TOASTS {
+                if let Some(oldest) = order.pop_back() {
+                    overflow.push(oldest);
+                }
+            }
+            overflow
+        };
+        for oldest in overflow {
+            self.remove_toast(oldest);
+            server_for_cap.expire(oldest);
+        }
 
         let timeout = notification.expire_timeout;
         let seconds = if timeout < 0 { 5 } else { timeout / 1000 };
         if seconds > 0 && !notification.is_critical() {
             let weak = Rc::downgrade(self);
-            glib::timeout_add_seconds_local_once(seconds as u32, move || {
+            let timer = glib::timeout_add_seconds_local_once(seconds as u32, move || {
                 if let Some(shell) = weak.upgrade() {
+                    if let Some(entry) = shell.toast_cards.borrow_mut().get_mut(&id) {
+                        // The source is gone once it fired; just forget it.
+                        entry.timer = None;
+                    }
                     if let Some(server) = &shell.notifications {
-                        server.close(id, notifications::REASON_EXPIRED);
+                        server.expire(id);
                     }
                 }
             });
+            if let Some(entry) = self.toast_cards.borrow_mut().get_mut(&id) {
+                entry.timer = Some(timer);
+            }
         }
     }
 
     fn remove_toast(&self, id: u32) {
-        if let Some(widget) = self.toast_cards.borrow_mut().remove(&id) {
-            widget.unparent();
+        if let Some(entry) = self.toast_cards.borrow_mut().remove(&id) {
+            if let Some(timer) = entry.timer {
+                timer.remove();
+            }
+            entry.widget.unparent();
         }
+        self.toast_order.borrow_mut().retain(|queued| *queued != id);
     }
 
     /// Rebuilds the notification center list and the panel badge.
