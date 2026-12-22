@@ -200,12 +200,30 @@ fn basename(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// Plain-data view of an application, safe to move to a worker thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppProbe {
+    pub id: String,
+    pub executable: String,
+    pub startup_wm_class: Option<String>,
+}
+
+impl AppEntry {
+    pub fn probe(&self) -> AppProbe {
+        AppProbe {
+            id: self.id.clone(),
+            executable: self.info.executable().to_string_lossy().into_owned(),
+            startup_wm_class: self.startup_wm_class.clone(),
+        }
+    }
+}
+
 /// Returns the ids of applications that currently have running processes.
-pub fn running_ids(apps: &[AppEntry], snapshot: &ProcessSnapshot) -> Vec<String> {
-    apps.iter()
+pub fn running_ids(probes: &[AppProbe], snapshot: &ProcessSnapshot) -> Vec<String> {
+    probes
+        .iter()
         .filter(|app| {
-            let executable = app.info.executable().to_string_lossy().into_owned();
-            snapshot.is_running(&executable, &app.id, app.startup_wm_class.as_deref())
+            snapshot.is_running(&app.executable, &app.id, app.startup_wm_class.as_deref())
         })
         .map(|app| app.id.clone())
         .collect()

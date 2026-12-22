@@ -7,6 +7,7 @@ mod notifications;
 mod prefs;
 mod shell;
 mod system;
+mod worker;
 
 use clap::Parser;
 use config::{Args, Config};

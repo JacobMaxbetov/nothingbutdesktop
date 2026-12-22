@@ -20,6 +20,7 @@ use crate::file_search;
 use crate::notifications::{self, NotificationServer};
 use crate::prefs::{Prefs, MAX_ICON_SIZE, MIN_ICON_SIZE};
 use crate::system::{self, Brightness};
+use crate::worker;
 
 const LAUNCHER_DOCK_ID: &str = "nbd:launcher";
 
@@ -95,7 +96,11 @@ pub struct Shell {
     brightness_backend: RefCell<Option<Brightness>>,
     pinned: RefCell<Vec<String>>,
     running: RefCell<HashSet<String>>,
+    running_scan_in_flight: Cell<bool>,
     file_generation: Cell<u64>,
+    cc_generation: Cell<u64>,
+    volume_debounce: RefCell<Option<glib::SourceId>>,
+    brightness_debounce: RefCell<Option<glib::SourceId>>,
     notifications: Option<Rc<NotificationServer>>,
     notification_badge: gtk::Label,
     notification_list: gtk::Box,
@@ -672,15 +677,19 @@ impl Shell {
             volume_scale.connect_value_changed(move |scale| {
                 if let Some(shell) = weak_volume.upgrade() {
                     if !shell.cc.updating.get() {
-                        system::set_audio_volume(scale.value().round() as u8);
+                        shell.schedule_volume(scale.value().round() as u8);
                     }
                 }
             });
             let weak_mute = weak.clone();
             mute_button.connect_clicked(move |_| {
-                system::toggle_audio_mute();
                 if let Some(shell) = weak_mute.upgrade() {
-                    shell.refresh_audio();
+                    let weak = Rc::downgrade(&shell);
+                    worker::spawn(system::toggle_audio_mute, move |_| {
+                        if let Some(shell) = weak.upgrade() {
+                            shell.refresh_control_center();
+                        }
+                    });
                 }
             });
 
@@ -689,15 +698,8 @@ impl Shell {
                 let weak_brightness = weak.clone();
                 scale.connect_value_changed(move |scale| {
                     if let Some(shell) = weak_brightness.upgrade() {
-                        if shell.cc.updating.get() {
-                            return;
-                        }
-                        let backend = shell.brightness_backend.borrow().clone();
-                        if let Some(backend) = backend {
-                            let value = backend.raw_value(scale.value());
-                            if let Err(err) = system::set_brightness(&backend, value) {
-                                eprintln!("NBD: cannot set brightness: {err}");
-                            }
+                        if !shell.cc.updating.get() {
+                            shell.schedule_brightness(scale.value());
                         }
                     }
                 });
@@ -806,7 +808,11 @@ impl Shell {
                 dock_pointer_near: Cell::new(false),
                 pinned: RefCell::new(Vec::new()),
                 running: RefCell::new(HashSet::new()),
+                running_scan_in_flight: Cell::new(false),
                 file_generation: Cell::new(0),
+                cc_generation: Cell::new(0),
+                volume_debounce: RefCell::new(None),
+                brightness_debounce: RefCell::new(None),
                 launcher,
                 launcher_backdrop,
                 launcher_open: Cell::new(false),
@@ -895,15 +901,18 @@ impl Shell {
 
     /// Keeps the panel network and battery indicators event-driven: values
     /// change only when the underlying services emit properties-changed.
+    /// The blocking D-Bus reads run on worker threads.
     fn watch_panel_state(&self) {
         if let Some(proxy) = system::network_proxy() {
             let label = self.network_label.clone();
             let update = move || {
-                let state = system::network_state();
-                label.set_text(if state.available {
-                    system::connectivity_label(state.connectivity)
-                } else {
-                    ""
+                let label = label.clone();
+                worker::spawn(system::network_state, move |state| {
+                    label.set_text(if state.available {
+                        system::connectivity_label(state.connectivity)
+                    } else {
+                        ""
+                    });
                 });
             };
             update();
@@ -913,11 +922,13 @@ impl Shell {
         if let Some(proxy) = system::battery_proxy() {
             let label = self.battery_label.clone();
             let update = move || {
-                let battery = system::battery_state();
-                label.set_visible(battery.present);
-                if battery.present {
-                    label.set_text(&format!("{}%", battery.percentage.round() as u32));
-                }
+                let label = label.clone();
+                worker::spawn(system::battery_state, move |battery| {
+                    label.set_visible(battery.present);
+                    if battery.present {
+                        label.set_text(&format!("{}%", battery.percentage.round() as u32));
+                    }
+                });
             };
             update();
             system::subscribe_changes(&proxy, update);
@@ -925,7 +936,22 @@ impl Shell {
         }
     }
 
-    fn refresh_control_center(&self) {
+    /// Gathers Control Center values on a worker thread. Results from older
+    /// in-flight requests are discarded by generation.
+    fn refresh_control_center(self: &Rc<Self>) {
+        let generation = self.cc_generation.get() + 1;
+        self.cc_generation.set(generation);
+        let weak = Rc::downgrade(self);
+        worker::spawn(system::control_center_state, move |state| {
+            if let Some(shell) = weak.upgrade() {
+                if shell.cc_generation.get() == generation {
+                    shell.apply_control_center(state);
+                }
+            }
+        });
+    }
+
+    fn apply_control_center(&self, state: system::ControlCenterState) {
         let cc = &self.cc;
         cc.updating.set(true);
 
@@ -935,7 +961,7 @@ impl Shell {
             }
         }
 
-        let network = system::network_state();
+        let network = state.network;
         cc.wifi.set_active(network.wifi_enabled);
         cc.wifi.set_state(&if !network.available {
             "Unavailable".to_string()
@@ -949,7 +975,7 @@ impl Shell {
             "Off".to_string()
         });
 
-        let bluetooth = system::bluetooth_state();
+        let bluetooth = state.bluetooth;
         cc.bluetooth.set_active(bluetooth.powered);
         cc.bluetooth.set_state(if !bluetooth.available {
             "Unavailable"
@@ -959,7 +985,7 @@ impl Shell {
             "Off"
         });
 
-        let night_light = system::night_light_state();
+        let night_light = state.night_light;
         cc.night_light.set_active(night_light.enabled);
         cc.night_light.set_state(if !night_light.available {
             "Unavailable"
@@ -969,7 +995,7 @@ impl Shell {
             "Off"
         });
 
-        let power = system::power_profile_state();
+        let power = state.power;
         cc.power.set_active(power.active == "performance");
         cc.power.set_state(if !power.available {
             "Unavailable"
@@ -982,7 +1008,7 @@ impl Shell {
             }
         });
 
-        let battery = system::battery_state();
+        let battery = state.battery;
         cc.battery_row.set_visible(battery.present);
         if battery.present {
             cc.battery_bar.set_fraction(battery.percentage / 100.0);
@@ -1004,68 +1030,142 @@ impl Shell {
         }
 
         if let Some(scale) = &cc.brightness {
-            if let Some(backend) = system::brightness() {
+            if let Some(backend) = state.brightness {
                 scale.set_value(backend.percent());
                 *self.brightness_backend.borrow_mut() = Some(backend);
             }
         }
 
-        cc.updating.set(false);
-
-        self.refresh_audio();
-    }
-
-    fn refresh_audio(&self) {
-        let cc = &self.cc;
-        let audio = system::audio_state();
-        cc.updating.set(true);
+        let audio = state.audio;
         cc.volume.set_sensitive(audio.available);
         cc.mute_button.set_sensitive(audio.available);
         cc.volume.set_value(f64::from(audio.volume));
         let icon = resolve_icon(system::volume_icon_candidates(audio.volume, audio.muted));
         cc.mute_image.set_icon_name(Some(&icon));
+
         cc.updating.set(false);
     }
 
-    fn toggle_wifi(&self) {
-        let state = system::network_state();
-        if let Err(err) = system::set_wifi(!state.wifi_enabled) {
-            eprintln!("NBD: cannot toggle Wi-Fi: {err}");
-        }
-        self.refresh_control_center();
+    fn toggle_wifi(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        worker::spawn(
+            || {
+                let state = system::network_state();
+                system::set_wifi(!state.wifi_enabled)
+            },
+            move |result| {
+                if let Err(err) = result {
+                    eprintln!("NBD: cannot toggle Wi-Fi: {err}");
+                }
+                if let Some(shell) = weak.upgrade() {
+                    shell.refresh_control_center();
+                }
+            },
+        );
     }
 
-    fn toggle_bluetooth(&self) {
-        let state = system::bluetooth_state();
-        if let Err(err) = system::set_bluetooth(!state.powered) {
-            eprintln!("NBD: cannot toggle Bluetooth: {err}");
-        }
-        self.refresh_control_center();
+    fn toggle_bluetooth(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        worker::spawn(
+            || {
+                let state = system::bluetooth_state();
+                system::set_bluetooth(!state.powered)
+            },
+            move |result| {
+                if let Err(err) = result {
+                    eprintln!("NBD: cannot toggle Bluetooth: {err}");
+                }
+                if let Some(shell) = weak.upgrade() {
+                    shell.refresh_control_center();
+                }
+            },
+        );
     }
 
-    fn toggle_night_light(&self) {
-        let state = system::night_light_state();
-        if let Err(err) = system::set_night_light(!state.enabled) {
-            eprintln!("NBD: cannot toggle night light: {err}");
-        }
-        self.refresh_control_center();
+    fn toggle_night_light(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        worker::spawn(
+            || {
+                let state = system::night_light_state();
+                system::set_night_light(!state.enabled)
+            },
+            move |result| {
+                if let Err(err) = result {
+                    eprintln!("NBD: cannot toggle night light: {err}");
+                }
+                if let Some(shell) = weak.upgrade() {
+                    shell.refresh_control_center();
+                }
+            },
+        );
     }
 
-    fn cycle_power_profile(&self) {
-        let state = system::power_profile_state();
-        if state.profiles.is_empty() {
-            return;
+    fn cycle_power_profile(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        worker::spawn(
+            || {
+                let state = system::power_profile_state();
+                if state.profiles.is_empty() {
+                    return Ok(());
+                }
+                let index = state
+                    .profiles
+                    .iter()
+                    .position(|p| p == &state.active)
+                    .map(|i| (i + 1) % state.profiles.len())
+                    .unwrap_or(0);
+                system::set_power_profile(&state.profiles[index])
+            },
+            move |result| {
+                if let Err(err) = result {
+                    eprintln!("NBD: cannot set power profile: {err}");
+                }
+                if let Some(shell) = weak.upgrade() {
+                    shell.refresh_control_center();
+                }
+            },
+        );
+    }
+
+    /// Debounces volume writes while the slider is dragged.
+    fn schedule_volume(self: &Rc<Self>, percent: u8) {
+        if let Some(id) = self.volume_debounce.borrow_mut().take() {
+            id.remove();
         }
-        let index = state
-            .profiles
-            .iter()
-            .position(|p| p == &state.active)
-            .map(|i| (i + 1) % state.profiles.len())
-            .unwrap_or(0);
-        if let Err(err) = system::set_power_profile(&state.profiles[index]) {
-            eprintln!("NBD: cannot set power profile: {err}");
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            if let Some(shell) = weak.upgrade() {
+                *shell.volume_debounce.borrow_mut() = None;
+                worker::spawn(move || system::set_audio_volume(percent), |_| {});
+            }
+        });
+        *self.volume_debounce.borrow_mut() = Some(id);
+    }
+
+    /// Debounces brightness writes while the slider is dragged.
+    fn schedule_brightness(self: &Rc<Self>, percent: f64) {
+        if let Some(id) = self.brightness_debounce.borrow_mut().take() {
+            id.remove();
         }
-        self.refresh_control_center();
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            if let Some(shell) = weak.upgrade() {
+                *shell.brightness_debounce.borrow_mut() = None;
+                let backend = shell.brightness_backend.borrow().clone();
+                if let Some(backend) = backend {
+                    let value = backend.raw_value(percent);
+                    worker::spawn(
+                        move || system::set_brightness(&backend, value),
+                        |result| {
+                            if let Err(err) = result {
+                                eprintln!("NBD: cannot set brightness: {err}");
+                            }
+                        },
+                    );
+                }
+            }
+        });
+        *self.brightness_debounce.borrow_mut() = Some(id);
     }
 
     fn load_apps(self: &Rc<Self>, _show_dock: bool) {
@@ -1307,8 +1407,26 @@ impl Shell {
     }
 
     fn update_running_apps(self: &Rc<Self>) {
-        let snapshot = apps::ProcessSnapshot::capture();
-        let ids = apps::running_ids(&self.apps.borrow(), &snapshot);
+        if self.running_scan_in_flight.replace(true) {
+            return;
+        }
+        let probes: Vec<apps::AppProbe> = self.apps.borrow().iter().map(AppEntry::probe).collect();
+        let weak = Rc::downgrade(self);
+        worker::spawn(
+            move || {
+                let snapshot = apps::ProcessSnapshot::capture();
+                apps::running_ids(&probes, &snapshot)
+            },
+            move |ids| {
+                if let Some(shell) = weak.upgrade() {
+                    shell.running_scan_in_flight.set(false);
+                    shell.apply_running_ids(ids);
+                }
+            },
+        );
+    }
+
+    fn apply_running_ids(self: &Rc<Self>, ids: Vec<String>) {
         let running: HashSet<String> = ids.into_iter().collect();
         if *self.running.borrow() == running {
             return;

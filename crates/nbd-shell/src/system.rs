@@ -763,6 +763,31 @@ pub fn volume_icon_candidates(volume: u8, muted: bool) -> &'static [&'static str
     }
 }
 
+/// Everything the Control Center displays, gathered in a single blocking
+/// pass so the whole refresh can run on a worker thread.
+#[derive(Clone, Debug, Default)]
+pub struct ControlCenterState {
+    pub network: NetworkState,
+    pub bluetooth: BluetoothState,
+    pub night_light: NightLightState,
+    pub power: PowerProfileState,
+    pub battery: BatteryState,
+    pub brightness: Option<Brightness>,
+    pub audio: AudioState,
+}
+
+pub fn control_center_state() -> ControlCenterState {
+    ControlCenterState {
+        network: network_state(),
+        bluetooth: bluetooth_state(),
+        night_light: night_light_state(),
+        power: power_profile_state(),
+        battery: battery_state(),
+        brightness: brightness(),
+        audio: audio_state(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
